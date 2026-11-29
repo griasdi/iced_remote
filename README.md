@@ -143,14 +143,15 @@ a logical pixel times the scale.
 | `size` | `ok W H SCALE` |
 | `move X Y [MS]`, `down [BUTTON]`, `up [BUTTON]`, `click X Y [BUTTON] [MODS]`, `dblclick X Y`, `drag X1 Y1 X2 Y2 [STEPS] [MS]` | `ok` |
 | `scroll X Y DY [DX]` | `ok`; wheel lines, DY>0 scrolls up, DY<0 scrolls down |
-| `key SPEC`, `keydown SPEC`, `keyup SPEC`, `type [-e] TEXT` | `ok`; `-e`: `\n` Enter, `\t` Tab, `\\` backslash |
+| `key SPEC`, `keydown SPEC`, `keyup SPEC` | `ok` |
+| `type [--any] [-e] TEXT` | `ok`; `err no text field has the focus; focused: …` when no text input holds the focus (iced's `text_editor` and custom widgets report only a focusable: use `--any`); `-e`: `\n` Enter, `\t` Tab, `\\` backslash |
 | `tap [--nth N] TARGET` | `ok X Y` (clicked point) |
 | `hover [--nth N] TARGET` | `ok X Y` (the pointer moved to the widget's centre) |
 | `find [--nth N] TARGET` | `ok X Y W H` (visible bounds) |
 | `find-all TARGET` | `ok N` + one `X Y W H` line per match (` hidden` when scrolled away) |
 | `focused` | `ok X Y W H` or `err none` |
 | `tree [--all]` | `ok N` + node lines |
-| `wait-for [--timeout MS] TARGET` | `ok X Y W H` or `err timeout` (default 5000) |
+| `wait-for [--timeout MS] TARGET` | `ok X Y W H` or `err timeout`, for a text target followed by `; similar: "…"` (default 5000) |
 | `wait-gone [--timeout MS] TARGET` | `ok` or `err timeout` (default 5000) |
 | `wait-idle [--timeout MS] [MS]` | `ok idle`, `ok animating` or `err timeout` (quiet MS default 200, timeout default 10000) |
 | `screenshot [--annotate] [--no-pointer] [--crop X Y W H] [--zoom N] PATH` | `ok PATH WxH scale S` (+ node lines with `--annotate`; `--no-pointer`: no hover state) |

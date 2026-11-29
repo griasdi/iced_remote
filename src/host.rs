@@ -910,12 +910,15 @@ where
                 .iter()
                 .find(|(id, _)| *id == waiter.window)
                 .map(|(_, nodes)| nodes);
-            let answer = match nodes.map(|nodes| target_state(nodes, &waiter.target, waiter.appear))
-            {
+            let answer = match nodes {
                 None => window_closed(waiter.appear).to_owned(),
-                Some(Some(answer)) => answer,
-                Some(None) if now >= waiter.deadline => "err timeout".to_owned(),
-                Some(None) => return true,
+                Some(nodes) => match target_state(nodes, &waiter.target, waiter.appear) {
+                    Some(answer) => answer,
+                    None if now >= waiter.deadline => {
+                        target::wait_timeout(nodes, &waiter.target, waiter.appear)
+                    }
+                    None => return true,
+                },
             };
             let _ = waiter.reply.send(answer);
             false
@@ -1100,12 +1103,22 @@ where
                 self.held -= keystroke.modifiers;
                 self.input(id, key_up_events(&keystroke, self.held))
             }
-            Command::Type(keystrokes) => {
-                let events: Vec<Event> = keystrokes
-                    .iter()
-                    .flat_map(|k| key_events(k, self.held))
-                    .collect();
-                self.input(id, events)
+            Command::Type { keystrokes, any } => {
+                let refused = if any {
+                    None
+                } else {
+                    target::typing_focus(&self.inventory(id)).err()
+                };
+                match refused {
+                    Some(e) => format!("err {e}"),
+                    None => {
+                        let events: Vec<Event> = keystrokes
+                            .iter()
+                            .flat_map(|k| key_events(k, self.held))
+                            .collect();
+                        self.input(id, events)
+                    }
+                }
             }
             Command::Tap { target, nth } => {
                 let nodes = self.inventory(id);

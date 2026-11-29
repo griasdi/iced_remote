@@ -375,9 +375,24 @@ pub(crate) fn pick<'a>(
 /// `not found: TARGET` with up to three texts that contain the target's
 /// text or are contained in it, ignoring case.
 pub(crate) fn not_found(nodes: &[Node], target: &Target) -> String {
-    let mut message = format!("not found: {target}");
+    format!("not found: {target}{}", similar(nodes, target))
+}
+
+/// What `wait-for` (`appear`) or `wait-gone` answers once its timeout passed: `err timeout`,
+/// for `wait-for` followed by the similar texts.
+pub(crate) fn wait_timeout(nodes: &[Node], target: &Target, appear: bool) -> String {
+    if appear {
+        format!("err timeout{}", similar(nodes, target))
+    } else {
+        "err timeout".to_owned()
+    }
+}
+
+/// `; similar: "A", "B"` with up to three texts that contain the target's text or are
+/// contained in it, ignoring case; empty without any, and for an id target.
+fn similar(nodes: &[Node], target: &Target) -> String {
     let Some(needle) = target.needle().map(str::to_lowercase) else {
-        return message;
+        return String::new();
     };
     let mut similar: Vec<&str> = Vec::new();
     for text in nodes.iter().filter_map(|n| n.text.as_deref()) {
@@ -392,14 +407,42 @@ pub(crate) fn not_found(nodes: &[Node], target: &Target) -> String {
             }
         }
     }
-    if !similar.is_empty() {
-        let quoted: Vec<String> = similar
-            .iter()
-            .map(|t| format!("\"{}\"", escape(t)))
-            .collect();
-        message.push_str(&format!("; similar: {}", quoted.join(", ")));
+    if similar.is_empty() {
+        return String::new();
     }
-    message
+    let quoted: Vec<String> = similar
+        .iter()
+        .map(|t| format!("\"{}\"", escape(t)))
+        .collect();
+    format!("; similar: {}", quoted.join(", "))
+}
+
+/// `Ok` when the focused widget is a text input, else what `type` answers after `err `.
+/// A text input reports itself as input and focusable; without an id `dedupe` keeps both,
+/// and only the focusable carries the focus.
+pub(crate) fn typing_focus(nodes: &[Node]) -> Result<(), String> {
+    let what = match nodes.iter().find(|n| n.focused) {
+        None => "nothing".to_owned(),
+        Some(focused) => {
+            if focused.kind == Kind::Input
+                || nodes.iter().any(|n| {
+                    n.kind == Kind::Input
+                        && n.bounds == focused.bounds
+                        && n.raw_id == focused.raw_id
+                })
+            {
+                return Ok(());
+            }
+            let mut what = format!("{} box {}", focused.kind.name(), rect_words(focused.rect()));
+            if let Some(id) = &focused.id {
+                what.push_str(&format!(" id={}", escape(id)));
+            }
+            what
+        }
+    };
+    Err(format!(
+        "no text field has the focus; focused: {what} (type --any sends the keys anyway)"
+    ))
 }
 
 #[cfg(test)]
@@ -606,5 +649,52 @@ mod tests {
     fn escape_full_keeps_the_whole_text() {
         assert_eq!(escape_full(&"x".repeat(100)).len(), 100);
         assert_eq!(escape_full("a\"b\\c\nd"), "a\\\"b\\\\c\\u{000A}d");
+    }
+
+    #[test]
+    fn wait_timeout_names_similar_texts_for_text_targets_only() {
+        let nodes = vec![
+            node(
+                Kind::Text,
+                None,
+                (0.0, 0.0, 300.0, 20.0),
+                Some("This is not a publisher key or link. Paste 64 hex digits."),
+            ),
+            node(Kind::Text, None, (0.0, 30.0, 40.0, 20.0), Some("Save")),
+        ];
+        let text = Target::parse("This is not a publisher key or link");
+        assert!(
+            wait_timeout(&nodes, &text, true)
+                .starts_with("err timeout; similar: \"This is not a publisher key or link. Paste")
+        );
+        assert_eq!(wait_timeout(&nodes, &text, false), "err timeout");
+        assert_eq!(
+            wait_timeout(&nodes, &Target::parse("#x"), true),
+            "err timeout"
+        );
+    }
+
+    #[test]
+    fn typing_focus_needs_a_focused_text_input() {
+        let mut input = node(Kind::Input, Some("name"), (0.0, 0.0, 100.0, 30.0), None);
+        input.focused = true;
+        assert_eq!(typing_focus(&[input]), Ok(()));
+
+        let anonymous = node(Kind::Input, None, (0.0, 0.0, 100.0, 30.0), None);
+        let mut its_focus = node(Kind::Focusable, None, (0.0, 0.0, 100.0, 30.0), None);
+        its_focus.focused = true;
+        assert_eq!(typing_focus(&[anonymous, its_focus]), Ok(()));
+
+        let field = node(Kind::Input, None, (0.0, 40.0, 100.0, 30.0), None);
+        let mut button = node(Kind::Focusable, Some("add"), (0.0, 0.0, 60.0, 30.0), None);
+        button.focused = true;
+        let err = typing_focus(&[field.clone(), button]).unwrap_err();
+        assert!(
+            err.contains("focused: focusable box") && err.contains("id=add"),
+            "{err}"
+        );
+
+        let err = typing_focus(&[field]).unwrap_err();
+        assert!(err.contains("focused: nothing"), "{err}");
     }
 }

@@ -83,12 +83,15 @@ expect "^ok [0-9]+ [0-9]+$" tap '#name'
 expect "^ok$" type -e 'Ada\n'
 expect "^ok [0-9]+ [0-9]+ [0-9]+ [0-9]+$" wait-for Saved Ada
 expect "^ok [0-9]+ [0-9]+$" tap --nth 2 Save
+expect "^err no text field has the focus" type x
+expect "^ok$" type --any x
 expect "^ok [0-9]+ [0-9]+$" hover '#name'
 # `=` is exact text, `#` an id: the demo has a text "#rows" and a scrollable id "rows".
 expect "^ok [0-9]+ [0-9]+ [0-9]+ [0-9]+$" find '=#rows'
 expect "^ok [0-9]+ [0-9]+ [0-9]+ [0-9]+$" find '#rows'
 expect "^err not visible: " find Row 60
 expect '^err not found: Sav; similar: "Save"' find Sav
+expect '^err timeout; similar: "Save"' wait-for --timeout 300 Sav
 expect "^ok [0-9]+ [0-9]+$" tap '#settings'
 expect "^ok idle$" wait-idle
 expect "^ok [0-9]+ [0-9]+$" tap Copy

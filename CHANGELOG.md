@@ -7,11 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `type --any` types without a focused text field, for `text_editor` and
+  custom widgets.
+
 ### Changed
 
 - `screenshot --annotate` puts each number above its box instead of over
   the box's top-left corner, so labels no longer hide the first letters of
   a widget; boxes at the top edge keep the label inside.
+- `type` answers `err no text field has the focus; focused: …` instead of
+  `ok` when no text input holds the focus, so keys no longer vanish into a
+  button. Scripts that type into a `text_editor` or a custom widget add
+  `--any`.
+- A `wait-for` on a text that times out names up to three similar texts
+  (`err timeout; similar: "…"`), as `find` and `tap` do.
 
 ## [0.4.0] - 2026-11-27
 

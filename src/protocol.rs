@@ -59,8 +59,8 @@ pub(crate) const USAGE: &[(&str, &str, &str)] = &[
     ("keyup", "keyup SPEC", "release a held key"),
     (
         "type",
-        "type [-e] TEXT",
-        "type text, spaces kept; -e: \\n Enter, \\t Tab, \\\\ backslash",
+        "type [--any] [-e] TEXT",
+        "type into the focused text field, spaces kept; -e: \\n Enter, \\t Tab, \\\\ backslash; --any: without one too",
     ),
     (
         "tap",
@@ -209,8 +209,11 @@ pub(crate) enum Command {
     KeyDown(Keystroke),
     KeyUp(Keystroke),
     /// Key presses, one per character; `type -e` turns `\n` and `\t` into
-    /// Enter and Tab.
-    Type(Vec<Keystroke>),
+    /// Enter and Tab. Without `any` (`--any`) only into a focused text input.
+    Type {
+        keystrokes: Vec<Keystroke>,
+        any: bool,
+    },
     Tap {
         target: Target,
         nth: Option<usize>,
@@ -463,6 +466,11 @@ impl Command {
                 }
             }
             "type" => {
+                let (any, rest) = match rest.strip_prefix("--any") {
+                    Some("") => (true, ""),
+                    Some(after) if after.starts_with(' ') => (true, &after[1..]),
+                    _ => (false, rest),
+                };
                 let keystrokes = match escaped(rest) {
                     Some(text) => {
                         required(text)?;
@@ -482,7 +490,7 @@ impl Command {
                             .collect()
                     }
                 };
-                Command::Type(keystrokes)
+                Command::Type { keystrokes, any }
             }
             "tap" | "hover" | "find" => {
                 let (opts, target) = options(NTH_OPTIONS)?;
@@ -762,7 +770,7 @@ mod tests {
         );
         assert_eq!(
             Command::parse("type").unwrap_err(),
-            "type: missing argument; usage: type [-e] TEXT"
+            "type: missing argument; usage: type [--any] [-e] TEXT"
         );
         assert_eq!(
             Command::parse("tap --nth 2").unwrap_err(),
@@ -980,12 +988,12 @@ mod tests {
                 Modifiers::CTRL | Modifiers::SHIFT
             )
         );
-        let typed = |text: &str| {
-            Command::Type(
-                text.chars()
-                    .map(|c| Keystroke::character(c, Modifiers::empty()))
-                    .collect(),
-            )
+        let typed = |text: &str| Command::Type {
+            keystrokes: text
+                .chars()
+                .map(|c| Keystroke::character(c, Modifiers::empty()))
+                .collect(),
+            any: false,
         };
         assert_eq!(
             Command::parse("type hello  world").unwrap(),
@@ -994,6 +1002,20 @@ mod tests {
         // Without -e a backslash is just a character, and so is a leading "-e" word.
         assert_eq!(Command::parse("type a\\nb").unwrap(), typed("a\\nb"));
         assert_eq!(Command::parse("type -ex").unwrap(), typed("-ex"));
+        // --any only as a word of its own before the text, and not after -e.
+        assert_eq!(
+            Command::parse("type --any x").unwrap(),
+            Command::Type {
+                keystrokes: vec![Keystroke::character('x', Modifiers::empty())],
+                any: true,
+            }
+        );
+        assert_eq!(
+            Command::parse("type --any").unwrap_err(),
+            Command::parse("type").unwrap_err()
+        );
+        assert_eq!(Command::parse("type --anyx").unwrap(), typed("--anyx"));
+        assert_eq!(Command::parse("type -e --any x").unwrap(), typed("--any x"));
         assert!(Command::parse("click 1 2 left hyper").is_err());
     }
 
@@ -1004,15 +1026,24 @@ mod tests {
         let ch = |c| Keystroke::character(c, Modifiers::empty());
         assert_eq!(
             Command::parse("type -e a\\nb\\t\\\\").unwrap(),
-            Command::Type(vec![ch('a'), enter.clone(), ch('b'), tab, ch('\\')])
+            Command::Type {
+                keystrokes: vec![ch('a'), enter.clone(), ch('b'), tab, ch('\\')],
+                any: false,
+            }
         );
         assert_eq!(
             Command::parse("type -e Ada\\n").unwrap(),
-            Command::Type(vec![ch('A'), ch('d'), ch('a'), enter.clone()])
+            Command::Type {
+                keystrokes: vec![ch('A'), ch('d'), ch('a'), enter.clone()],
+                any: false,
+            }
         );
         assert_eq!(
             Command::parse("type -e a  b").unwrap(),
-            Command::Type(vec![ch('a'), ch(' '), ch(' '), ch('b')])
+            Command::Type {
+                keystrokes: vec![ch('a'), ch(' '), ch(' '), ch('b')],
+                any: false,
+            }
         );
         assert_eq!(
             Command::parse("type -e a\\xb").unwrap_err(),
@@ -1024,7 +1055,7 @@ mod tests {
         );
         assert_eq!(
             Command::parse("type -e").unwrap_err(),
-            "type: missing argument; usage: type [-e] TEXT"
+            "type: missing argument; usage: type [--any] [-e] TEXT"
         );
         assert_eq!(
             Command::parse("clip-set -e a\\nb\\\\").unwrap(),
