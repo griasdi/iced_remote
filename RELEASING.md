@@ -80,8 +80,14 @@ gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -
 
 ```sh
 cargo install --path . --bin iced-remote --locked
-omp plugin marketplace update iced-remote    # re-copies the skill files
-omp plugin install --force iced-design@iced-remote
+```
+
+The skill is never installed through a marketplace. In every repository that
+carries a copy (griasdi: `--agent omp`, `.omp/skills/iced-design`), update the
+copy and commit it with the dependency bump:
+
+```sh
+iced-remote install --agent omp --yes <repo>
 ```
 
 ## Trusted Publishing
