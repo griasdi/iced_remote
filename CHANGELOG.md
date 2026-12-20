@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
 ### Changed
 
 - `clip` with an empty clipboard text answers `ok` instead of `ok ` with a
@@ -231,7 +233,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skill: iced platform reference, headless verification, audit, adapt,
   variants and DESIGN.md mapping.
 
-[Unreleased]: https://github.com/griasdi/iced_remote/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/griasdi/iced_remote/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/griasdi/iced_remote/releases/tag/v0.5.1
 [0.5.0]: https://github.com/griasdi/iced_remote/releases/tag/v0.5.0
 [0.4.0]: https://github.com/griasdi/iced_remote/releases/tag/v0.4.0
 [0.3.1]: https://github.com/griasdi/iced_remote/releases/tag/v0.3.1
