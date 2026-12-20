@@ -65,6 +65,7 @@ mod install;
 mod keys;
 mod protocol;
 mod remote;
+mod reply;
 mod target;
 
 pub mod cli;

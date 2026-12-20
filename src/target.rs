@@ -378,13 +378,13 @@ pub(crate) fn not_found(nodes: &[Node], target: &Target) -> String {
     format!("not found: {target}{}", similar(nodes, target))
 }
 
-/// What `wait-for` (`appear`) or `wait-gone` answers once its timeout passed: `err timeout`,
+/// Why `wait-for` (`appear`) or `wait-gone` failed once its timeout passed: `timeout`,
 /// for `wait-for` followed by the similar texts.
 pub(crate) fn wait_timeout(nodes: &[Node], target: &Target, appear: bool) -> String {
     if appear {
-        format!("err timeout{}", similar(nodes, target))
+        format!("timeout{}", similar(nodes, target))
     } else {
-        "err timeout".to_owned()
+        "timeout".to_owned()
     }
 }
 
@@ -665,13 +665,10 @@ mod tests {
         let text = Target::parse("This is not a publisher key or link");
         assert!(
             wait_timeout(&nodes, &text, true)
-                .starts_with("err timeout; similar: \"This is not a publisher key or link. Paste")
+                .starts_with("timeout; similar: \"This is not a publisher key or link. Paste")
         );
-        assert_eq!(wait_timeout(&nodes, &text, false), "err timeout");
-        assert_eq!(
-            wait_timeout(&nodes, &Target::parse("#x"), true),
-            "err timeout"
-        );
+        assert_eq!(wait_timeout(&nodes, &text, false), "timeout");
+        assert_eq!(wait_timeout(&nodes, &Target::parse("#x"), true), "timeout");
     }
 
     #[test]

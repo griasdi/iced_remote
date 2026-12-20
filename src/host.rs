@@ -36,6 +36,7 @@ use crate::channel::{self, Inflight};
 use crate::image::{self, Frame};
 use crate::keys::{key_down_events, key_events, key_up_events};
 use crate::protocol::{self, Command, Request, Shot};
+use crate::reply::Reply;
 use crate::target::{self, Node, Target};
 
 /// The frame interval while the interface asks for the next frame.
@@ -108,7 +109,7 @@ enum HostEvent<M> {
 /// Everything the loop waits on.
 enum Input<M> {
     Host(HostEvent<M>),
-    Control(Request, mpsc::Sender<String>),
+    Control(Request, mpsc::Sender<Reply>),
 }
 
 /// Runs the program headless until it exits, then ends the process.
@@ -228,9 +229,9 @@ struct Host<A: Program> {
     target_waiters: Vec<TargetWaiter>,
     last_target_check: Instant,
     /// Commands that arrived while an input command was settling.
-    queued: VecDeque<(Request, mpsc::Sender<String>)>,
+    queued: VecDeque<(Request, mpsc::Sender<Reply>)>,
     /// `quit` is answered once the loop has actually ended.
-    quit_replies: Vec<mpsc::Sender<String>>,
+    quit_replies: Vec<mpsc::Sender<Reply>>,
     /// When a `quit` the app has not acted on ends the process anyway.
     quit_deadline: Option<Instant>,
     quit_forced: bool,
@@ -304,7 +305,7 @@ fn too_large(size: Size, os_scale: f32) -> Option<String> {
     let p = physical(size, os_scale);
     (p.width > MAX_PHYSICAL || p.height > MAX_PHYSICAL).then(|| {
         format!(
-            "err too large: physical {}x{} exceeds {MAX_PHYSICAL}",
+            "too large: physical {}x{} exceeds {MAX_PHYSICAL}",
             p.width, p.height
         )
     })
@@ -314,7 +315,7 @@ fn too_large(size: Size, os_scale: f32) -> Option<String> {
 fn zoom_too_large(size: Size<u32>, zoom: u32) -> Option<String> {
     let w = u64::from(size.width) * u64::from(zoom);
     let h = u64::from(size.height) * u64::from(zoom);
-    (zoom > 1 && w * h > MAX_ZOOMED_PIXELS).then(|| format!("err zoom too large: {w}x{h}"))
+    (zoom > 1 && w * h > MAX_ZOOMED_PIXELS).then(|| format!("zoom too large: {w}x{h}"))
 }
 
 /// `size` limited to the window's `min_size` and `max_size`.
@@ -334,7 +335,7 @@ struct IdleWaiter {
     /// How long past the quiet time the waiter lasts.
     timeout: Duration,
     since: Instant,
-    reply: mpsc::Sender<String>,
+    reply: mpsc::Sender<Reply>,
 }
 
 /// A `wait-for` (`appear`) or `wait-gone`.
@@ -343,7 +344,7 @@ struct TargetWaiter {
     target: Target,
     appear: bool,
     deadline: Instant,
-    reply: mpsc::Sender<String>,
+    reply: mpsc::Sender<Reply>,
 }
 
 /// A running `record`: frames go through a bounded channel to a thread that
@@ -388,7 +389,7 @@ impl Recording {
     }
 
     /// Closes the stream and waits for ffmpeg to write the file.
-    fn finish(self) -> String {
+    fn finish(self) -> Reply {
         let Recording {
             path,
             written,
@@ -413,16 +414,16 @@ impl Recording {
             (Ok(()), Ok(_)) => None,
         };
         match failure {
-            Some(e) => format!("err ffmpeg: {e}: {}", stderr.trim()),
-            None if resized => format!(
-                "err window resized during recording: {} has the {written} frames before it",
+            Some(e) => Reply::err(format!("ffmpeg: {e}: {}", stderr.trim())),
+            None if resized => Reply::err(format!(
+                "window resized during recording: {} has the {written} frames before it",
                 path.display()
-            ),
-            None => format!(
-                "ok {} {written} frames {:.1}s",
+            )),
+            None => Reply::ok_with(format!(
+                "{} {written} frames {:.1}s",
                 path.display(),
                 written as f64 / f64::from(RECORD_FPS)
-            ),
+            )),
         }
     }
 }
@@ -630,25 +631,29 @@ where
 
     /// Answers everything still waiting once the loop has ended.
     fn close(&mut self) {
-        let bye = if self.quit_forced { "ok forced" } else { "ok" };
+        let bye = if self.quit_forced {
+            Reply::ok_with("forced")
+        } else {
+            Reply::ok()
+        };
         for reply in self.quit_replies.drain(..) {
-            let _ = reply.send(bye.to_owned());
+            let _ = reply.send(bye.clone());
         }
         for waiter in self.idle_waiters.drain(..) {
-            let _ = waiter.reply.send("err exiting".to_owned());
+            let _ = waiter.reply.send(Reply::err("exiting"));
         }
         for waiter in self.target_waiters.drain(..) {
-            let _ = waiter.reply.send("err exiting".to_owned());
+            let _ = waiter.reply.send(Reply::err("exiting"));
         }
         for (_, reply) in self.queued.drain(..) {
-            let _ = reply.send("err exiting".to_owned());
+            let _ = reply.send(Reply::err("exiting"));
         }
         if let Some(recording) = self.recording.take() {
             let path = recording.path.clone();
             eprintln!(
                 "[remote] recording {}: {}",
                 path.display(),
-                recording.finish()
+                recording.finish().text()
             );
         }
         // Dropping the receiver makes every later command fail at once
@@ -657,7 +662,7 @@ where
         let inputs = std::mem::replace(&mut self.inputs, closed);
         for input in inputs.try_iter() {
             if let Input::Control(_, reply) = input {
-                let _ = reply.send("err exiting".to_owned());
+                let _ = reply.send(Reply::err("exiting"));
             }
         }
     }
@@ -874,15 +879,15 @@ where
         self.idle_waiters.retain(|waiter| {
             let quiet_at = last_activity.max(waiter.since) + waiter.quiet;
             let answer = if now >= quiet_at && !redraw_due && !busy {
-                "ok idle"
+                Reply::ok_with("idle")
             } else if now >= quiet_at + ANIMATING_AFTER && !busy {
-                "ok animating"
+                Reply::ok_with("animating")
             } else if now >= waiter.since + waiter.quiet + waiter.timeout {
-                "err timeout"
+                Reply::err("timeout")
             } else {
                 return true;
             };
-            let _ = waiter.reply.send(answer.to_owned());
+            let _ = waiter.reply.send(answer);
             false
         });
     }
@@ -911,11 +916,11 @@ where
                 .find(|(id, _)| *id == waiter.window)
                 .map(|(_, nodes)| nodes);
             let answer = match nodes {
-                None => window_closed(waiter.appear).to_owned(),
+                None => window_closed(waiter.appear),
                 Some(nodes) => match target_state(nodes, &waiter.target, waiter.appear) {
                     Some(answer) => answer,
                     None if now >= waiter.deadline => {
-                        target::wait_timeout(nodes, &waiter.target, waiter.appear)
+                        Reply::err(target::wait_timeout(nodes, &waiter.target, waiter.appear))
                     }
                     None => return true,
                 },
@@ -925,7 +930,7 @@ where
         });
     }
 
-    fn control(&mut self, request: Request, reply: mpsc::Sender<String>) {
+    fn control(&mut self, request: Request, reply: mpsc::Sender<Reply>) {
         let Request { window, command } = request;
         // Commands about the process, not a window, ignore the selector.
         let answer = match command {
@@ -943,7 +948,7 @@ where
             }
             Command::RecordStop => match self.recording.take() {
                 Some(recording) => recording.finish(),
-                None => "err not recording".to_owned(),
+                None => Reply::err("not recording"),
             },
             Command::Appearance(mode) => {
                 self.appearance = mode;
@@ -953,15 +958,15 @@ where
                     window.redraw = window::RedrawRequest::NextFrame;
                 }
                 self.settle();
-                "ok".to_owned()
+                Reply::ok()
             }
             Command::Clip => match self.clipboard.read(clipboard::Kind::Standard) {
-                Some(text) => format!("ok {text}"),
-                None => "ok".to_owned(),
+                Some(text) => Reply::ok_with(text),
+                None => Reply::ok(),
             },
             Command::ClipSet(text) => {
                 self.clipboard.write(clipboard::Kind::Standard, text);
-                "ok".to_owned()
+                Reply::ok()
             }
             Command::Quit => {
                 self.quit_replies.push(reply);
@@ -971,36 +976,40 @@ where
             Command::Custom { name, args } => self.custom(&name, &args),
             command => match self.resolve(window) {
                 Ok(id) => return self.window_command(id, command, reply),
-                Err(e) => format!("err {e}"),
+                Err(e) => Reply::err(e),
             },
         };
         let _ = reply.send(answer);
     }
 
     /// `ok N`, then `INDEX WxH scale S title="TITLE"` for each open window.
-    fn windows(&self) -> String {
-        let mut out = format!("ok {}", self.windows.len());
-        for (i, window) in self.windows.iter().enumerate() {
-            let size = self.ui_size(window.id);
-            let title = self.program.title(&self.state, window.id);
-            out.push_str(&format!(
-                "\n{} {}x{} scale {} title=\"{}\"",
-                i + 1,
-                size.width,
-                size.height,
-                self.total_scale(window.id),
-                target::escape_full(&title)
-            ));
-        }
-        out
+    fn windows(&self) -> Reply {
+        let lines = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, window)| {
+                let size = self.ui_size(window.id);
+                let title = self.program.title(&self.state, window.id);
+                format!(
+                    "{} {}x{} scale {} title=\"{}\"",
+                    i + 1,
+                    size.width,
+                    size.height,
+                    self.total_scale(window.id),
+                    target::escape_full(&title)
+                )
+            })
+            .collect();
+        Reply::list(lines)
     }
 
-    fn info(&self, window: Option<usize>) -> String {
+    fn info(&self, window: Option<usize>) -> Reply {
         let id = match self.resolve(window) {
             Ok(id) => Some(id),
             // A daemon may have no window yet.
             Err(_) if window.is_none() => None,
-            Err(e) => return format!("err {e}"),
+            Err(e) => return Reply::err(e),
         };
         let size = id.map_or_else(String::new, |id| {
             let size = self.ui_size(id);
@@ -1011,14 +1020,14 @@ where
                 self.total_scale(id)
             )
         });
-        format!(
-            "ok pid {} app {}{size} appearance {} backend {} windows {}",
+        Reply::ok_with(format!(
+            "pid {} app {}{size} appearance {} backend {} windows {}",
             std::process::id(),
             A::name(),
             mode_name(self.appearance),
             self.renderer.name(),
             self.windows.len()
-        )
+        ))
     }
 
     /// Exits at once unless a window handles close requests itself; then
@@ -1041,36 +1050,55 @@ where
     }
 
     /// A command that acts on the window `id`.
-    fn window_command(&mut self, id: window::Id, command: Command, reply: mpsc::Sender<String>) {
+    fn window_command(&mut self, id: window::Id, command: Command, reply: mpsc::Sender<Reply>) {
         let answer = match command {
             Command::Size => {
                 let size = self.ui_size(id);
-                format!("ok {} {} {}", size.width, size.height, self.total_scale(id))
+                Reply::ok_with(format!(
+                    "{} {} {}",
+                    size.width,
+                    size.height,
+                    self.total_scale(id)
+                ))
             }
             Command::Move { to, over } if over.is_zero() => {
-                self.pointer(id, vec![moved(to)], Duration::ZERO)
+                self.pointer(id, vec![moved(to)], Duration::ZERO);
+                Reply::ok()
             }
             Command::Move { to, over } => {
                 let from = self.win(id).and_then(|w| w.cursor.position()).unwrap_or(to);
                 let steps = u32::try_from(over.as_millis() / 16)
                     .unwrap_or(u32::MAX)
                     .max(1);
-                self.pointer(id, path(from, to, steps).collect(), over / steps)
+                self.pointer(id, path(from, to, steps).collect(), over / steps);
+                Reply::ok()
             }
-            Command::Down(button) => self.pointer(id, vec![pressed(button)], Duration::ZERO),
-            Command::Up(button) => self.pointer(id, vec![released(button)], Duration::ZERO),
-            Command::Click(at, button, modifiers) => self.click(id, at, button, modifiers),
-            Command::DoubleClick(at) => self.pointer(
-                id,
-                vec![
-                    moved(at),
-                    pressed(mouse::Button::Left),
-                    released(mouse::Button::Left),
-                    pressed(mouse::Button::Left),
-                    released(mouse::Button::Left),
-                ],
-                Duration::ZERO,
-            ),
+            Command::Down(button) => {
+                self.pointer(id, vec![pressed(button)], Duration::ZERO);
+                Reply::ok()
+            }
+            Command::Up(button) => {
+                self.pointer(id, vec![released(button)], Duration::ZERO);
+                Reply::ok()
+            }
+            Command::Click(at, button, modifiers) => {
+                self.click(id, at, button, modifiers);
+                Reply::ok()
+            }
+            Command::DoubleClick(at) => {
+                self.pointer(
+                    id,
+                    vec![
+                        moved(at),
+                        pressed(mouse::Button::Left),
+                        released(mouse::Button::Left),
+                        pressed(mouse::Button::Left),
+                        released(mouse::Button::Left),
+                    ],
+                    Duration::ZERO,
+                );
+                Reply::ok()
+            }
             Command::Drag {
                 from,
                 to,
@@ -1082,26 +1110,35 @@ where
                     .chain(path(from, to, steps))
                     .chain([released(mouse::Button::Left)])
                     .collect();
-                self.pointer(id, events, over / steps)
+                self.pointer(id, events, over / steps);
+                Reply::ok()
             }
-            Command::Scroll { at, dx, dy } => self.pointer(
-                id,
-                vec![
-                    moved(at),
-                    Event::Mouse(mouse::Event::WheelScrolled {
-                        delta: mouse::ScrollDelta::Lines { x: dx, y: dy },
-                    }),
-                ],
-                Duration::ZERO,
-            ),
-            Command::Key(keystroke) => self.input(id, key_events(&keystroke, self.held)),
+            Command::Scroll { at, dx, dy } => {
+                self.pointer(
+                    id,
+                    vec![
+                        moved(at),
+                        Event::Mouse(mouse::Event::WheelScrolled {
+                            delta: mouse::ScrollDelta::Lines { x: dx, y: dy },
+                        }),
+                    ],
+                    Duration::ZERO,
+                );
+                Reply::ok()
+            }
+            Command::Key(keystroke) => {
+                self.input(id, key_events(&keystroke, self.held));
+                Reply::ok()
+            }
             Command::KeyDown(keystroke) => {
                 self.held |= keystroke.modifiers;
-                self.input(id, key_down_events(&keystroke, self.held))
+                self.input(id, key_down_events(&keystroke, self.held));
+                Reply::ok()
             }
             Command::KeyUp(keystroke) => {
                 self.held -= keystroke.modifiers;
-                self.input(id, key_up_events(&keystroke, self.held))
+                self.input(id, key_up_events(&keystroke, self.held));
+                Reply::ok()
             }
             Command::Type { keystrokes, any } => {
                 let refused = if any {
@@ -1110,13 +1147,14 @@ where
                     target::typing_focus(&self.inventory(id)).err()
                 };
                 match refused {
-                    Some(e) => format!("err {e}"),
+                    Some(e) => Reply::err(e),
                     None => {
                         let events: Vec<Event> = keystrokes
                             .iter()
                             .flat_map(|k| key_events(k, self.held))
                             .collect();
-                        self.input(id, events)
+                        self.input(id, events);
+                        Reply::ok()
                     }
                 }
             }
@@ -1125,15 +1163,15 @@ where
                 match target::pick(&nodes, &target, nth) {
                     Ok(node) => {
                         let (x, y) = target::centre(node.rect());
-                        let _ = self.click(
+                        self.click(
                             id,
                             Point::new(x, y),
                             mouse::Button::Left,
                             Modifiers::empty(),
                         );
-                        format!("ok {x} {y}")
+                        Reply::ok_with(format!("{x} {y}"))
                     }
-                    Err(e) => format!("err {e}"),
+                    Err(e) => Reply::err(e),
                 }
             }
             Command::Hover { target, nth } => {
@@ -1141,17 +1179,17 @@ where
                 match target::pick(&nodes, &target, nth) {
                     Ok(node) => {
                         let (x, y) = target::centre(node.rect());
-                        let _ = self.pointer(id, vec![moved(Point::new(x, y))], Duration::ZERO);
-                        format!("ok {x} {y}")
+                        self.pointer(id, vec![moved(Point::new(x, y))], Duration::ZERO);
+                        Reply::ok_with(format!("{x} {y}"))
                     }
-                    Err(e) => format!("err {e}"),
+                    Err(e) => Reply::err(e),
                 }
             }
             Command::Find { target, nth } => {
                 let nodes = self.inventory(id);
                 match target::pick(&nodes, &target, nth) {
-                    Ok(node) => format!("ok {}", target::rect_words(node.rect())),
-                    Err(e) => format!("err {e}"),
+                    Ok(node) => Reply::ok_with(target::rect_words(node.rect())),
+                    Err(e) => Reply::err(e),
                 }
             }
             Command::FindAll(target) => {
@@ -1169,21 +1207,20 @@ where
                     })
                     .collect();
                 if lines.is_empty() {
-                    format!("err {}", target::not_found(&nodes, &target))
+                    Reply::err(target::not_found(&nodes, &target))
                 } else {
-                    format!("ok {}\n{}", lines.len(), lines.join("\n"))
+                    Reply::list(lines)
                 }
             }
             Command::Focused => self.focused(id),
             Command::Tree { all } => {
                 let nodes = self.inventory(id);
-                let shown = target::filtered(&nodes, all);
-                let mut out = format!("ok {}", shown.len());
-                for (i, node) in shown.iter().enumerate() {
-                    out.push('\n');
-                    out.push_str(&target::node_line(i + 1, node));
-                }
-                out
+                let lines = target::filtered(&nodes, all)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, node)| target::node_line(i + 1, node))
+                    .collect();
+                Reply::list(lines)
             }
             Command::WaitFor { target, timeout } => {
                 return self.wait_target(id, target, true, timeout, reply);
@@ -1197,28 +1234,28 @@ where
             Command::Resize(_) | Command::Scale(_)
                 if self.recording.as_ref().is_some_and(|r| r.window == id) =>
             {
-                "err stop the recording first".to_owned()
+                Reply::err("stop the recording first")
             }
             Command::Resize(size) => {
                 let Some(window) = self.win(id) else {
-                    let _ = reply.send("err window closed".to_owned());
+                    let _ = reply.send(Reply::err("window closed"));
                     return;
                 };
                 let size = clamp(&window.settings, size);
                 if let Some(e) = too_large(size, window.os_scale) {
-                    e
+                    Reply::err(e)
                 } else {
                     if let Some(window) = self.win_mut(id) {
                         window.size = size;
                     }
                     let ui = self.ui_size(id);
-                    let _ = self.input(id, [Event::Window(window::Event::Resized(ui))]);
-                    format!("ok {} {}", size.width, size.height)
+                    self.input(id, [Event::Window(window::Event::Resized(ui))]);
+                    Reply::ok_with(format!("{} {}", size.width, size.height))
                 }
             }
             Command::Scale(scale) => {
                 if let Some(e) = self.win(id).and_then(|w| too_large(w.size, scale)) {
-                    e
+                    Reply::err(e)
                 } else {
                     if let Some(window) = self.win_mut(id) {
                         window.os_scale = scale;
@@ -1230,16 +1267,20 @@ where
                             Event::Window(window::Event::Rescaled(scale)),
                             Event::Window(window::Event::Resized(size)),
                         ],
-                    )
+                    );
+                    Reply::ok()
                 }
             }
-            Command::Drop(path) => self.input(
-                id,
-                [
-                    Event::Window(window::Event::FileHovered(path.clone())),
-                    Event::Window(window::Event::FileDropped(path)),
-                ],
-            ),
+            Command::Drop(path) => {
+                self.input(
+                    id,
+                    [
+                        Event::Window(window::Event::FileHovered(path.clone())),
+                        Event::Window(window::Event::FileDropped(path)),
+                    ],
+                );
+                Reply::ok()
+            }
             Command::Help
             | Command::Info
             | Command::Windows
@@ -1259,9 +1300,8 @@ impl<A> Host<A>
 where
     A: Program + 'static,
 {
-    fn help(&self) -> String {
-        let mut lines = vec!["ok".to_owned()];
-        lines.extend(protocol::help_lines());
+    fn help(&self) -> Reply {
+        let mut lines: Vec<String> = protocol::help_lines().collect();
         lines.extend(protocol::help_footer());
         lines.extend(
             self.hooks
@@ -1269,11 +1309,11 @@ where
                 .iter()
                 .map(|c| format!("custom: {} - {}", c.name, c.summary)),
         );
-        lines.join("\n")
+        Reply::ok_lines("", lines)
     }
 
     /// Runs a registered command's message through `update`.
-    fn custom(&mut self, name: &str, args: &str) -> String {
+    fn custom(&mut self, name: &str, args: &str) -> Reply {
         let built = self
             .hooks
             .commands
@@ -1281,13 +1321,13 @@ where
             .find(|c| c.name == name)
             .map(|c| (c.build)(args));
         match built {
-            None => format!("err unknown command \"{name}\" (see help)"),
-            Some(Err(e)) => format!("err {name}: {e}"),
+            None => Reply::err(format!("unknown command \"{name}\" (see help)")),
+            Some(Err(e)) => Reply::err(format!("{name}: {e}")),
             Some(Ok(message)) => {
                 self.last_activity = Instant::now();
                 self.update(message);
                 self.settle();
-                "ok".to_owned()
+                Reply::ok()
             }
         }
     }
@@ -1300,7 +1340,7 @@ where
         target: Target,
         appear: bool,
         timeout: Duration,
-        reply: mpsc::Sender<String>,
+        reply: mpsc::Sender<Reply>,
     ) {
         let nodes = self.inventory(id);
         if let Some(answer) = target_state(&nodes, &target, appear) {
@@ -1317,13 +1357,7 @@ where
         });
     }
 
-    fn click(
-        &mut self,
-        id: window::Id,
-        at: Point,
-        button: mouse::Button,
-        modifiers: Modifiers,
-    ) -> String {
+    fn click(&mut self, id: window::Id, at: Point, button: mouse::Button, modifiers: Modifiers) {
         let mut events = vec![moved(at), pressed(button), released(button)];
         if !modifiers.is_empty() {
             events.insert(
@@ -1336,12 +1370,12 @@ where
                 self.held,
             )));
         }
-        self.pointer(id, events, Duration::ZERO)
+        self.pointer(id, events, Duration::ZERO);
     }
 
     /// Delivers input one event at a time, as a window would across frames,
     /// then lets the answers from subscriptions arrive before replying.
-    fn input(&mut self, id: window::Id, events: impl IntoIterator<Item = Event>) -> String {
+    fn input(&mut self, id: window::Id, events: impl IntoIterator<Item = Event>) {
         for event in events {
             self.deliver(id, vec![event]);
             if self.exit.is_some() {
@@ -1349,7 +1383,6 @@ where
             }
         }
         self.settle();
-        "ok".to_owned()
     }
 
     /// Delivers pointer events with the loop running in between, the way a
@@ -1357,7 +1390,7 @@ where
     /// the press must be processed before the first move arrives. A zero
     /// `interval` settles after each event; otherwise event `i` is followed
     /// by running the loop until `start + interval * (i + 1)`.
-    fn pointer(&mut self, id: window::Id, events: Vec<Event>, interval: Duration) -> String {
+    fn pointer(&mut self, id: window::Id, events: Vec<Event>, interval: Duration) {
         let start = Instant::now();
         for (i, event) in (1u32..).zip(events) {
             self.deliver(id, vec![event]);
@@ -1371,7 +1404,6 @@ where
             }
         }
         self.settle();
-        "ok".to_owned()
     }
 
     /// Runs the loop until it has been quiet for `SETTLE`, at most
@@ -1442,7 +1474,7 @@ where
     }
 
     /// `ok X Y W H` of the widget that holds the keyboard focus, `err none` without one.
-    fn focused(&mut self, id: window::Id) -> String {
+    fn focused(&mut self, id: window::Id) -> Reply {
         let found = self
             .with_ui(id, |ui, renderer, _| {
                 let mut selector = iced_selector::is_focused().find();
@@ -1455,18 +1487,21 @@ where
             .flatten();
         match found {
             Some(found) => match found.visible_bounds() {
-                Some(b) => format!("ok {}", target::rect_words(b)),
-                None => format!("err not visible: {}", target::rect_words(found.bounds())),
+                Some(b) => Reply::ok_with(target::rect_words(b)),
+                None => Reply::err(format!(
+                    "not visible: {}",
+                    target::rect_words(found.bounds())
+                )),
             },
-            None => "err none".to_owned(),
+            None => Reply::err("none"),
         }
     }
 
     /// Render, annotate, crop, zoom, write.
-    fn screenshot_command(&mut self, id: window::Id, shot: Shot) -> String {
+    fn screenshot_command(&mut self, id: window::Id, shot: Shot) -> Reply {
         let scale = self.total_scale(id);
         let Some(mut frame) = self.render(id, !shot.no_pointer) else {
-            return "err window closed".to_owned();
+            return Reply::err("window closed");
         };
         let mut lines = Vec::new();
         if shot.annotate {
@@ -1484,27 +1519,23 @@ where
         if let Some(rect) = shot.crop {
             frame = match image::crop(&frame, rect, scale) {
                 Ok(frame) => frame,
-                Err(e) => return format!("err {e}"),
+                Err(e) => return Reply::err(e),
             };
         }
         if let Some(e) = zoom_too_large(frame.size, shot.zoom) {
-            return e;
+            return Reply::err(e);
         }
         let frame = image::zoom(&frame, shot.zoom);
         if let Err(e) = image::write_png(&shot.path, &frame) {
-            return format!("err {}: {e}", shot.path.display());
+            return Reply::err(format!("{}: {e}", shot.path.display()));
         }
-        let mut out = format!(
-            "ok {} {}x{} scale {scale}",
+        let head = format!(
+            "{} {}x{} scale {scale}",
             shot.path.display(),
             frame.size.width,
             frame.size.height
         );
-        for line in lines {
-            out.push('\n');
-            out.push_str(&line);
-        }
-        out
+        Reply::ok_lines(head, lines)
     }
 
     /// Draws a frame of the window and reads it back as RGBA; `None` once the
@@ -1553,16 +1584,16 @@ where
     }
 
     /// Starts ffmpeg on a raw RGBA stream of the frames `capture` renders.
-    fn record(&mut self, id: window::Id, path: PathBuf) -> String {
+    fn record(&mut self, id: window::Id, path: PathBuf) -> Reply {
         if let Some(recording) = &self.recording {
-            return format!("err already recording {}", recording.path.display());
+            return Reply::err(format!("already recording {}", recording.path.display()));
         }
         // ffmpeg opens the output only once it has read the first frame, so
         // a missing directory would otherwise surface at `record-stop`.
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
             && !dir.is_dir()
         {
-            return format!("err no directory {}", dir.display());
+            return Reply::err(format!("no directory {}", dir.display()));
         }
         let size = self.physical_size(id);
         let spawned = std::process::Command::new("ffmpeg")
@@ -1581,12 +1612,12 @@ where
             .spawn();
         let mut child = match spawned {
             Ok(child) => child,
-            Err(e) => return format!("err ffmpeg: {e}"),
+            Err(e) => return Reply::err(format!("ffmpeg: {e}")),
         };
         let (Some(mut stdin), Some(pipe)) = (child.stdin.take(), child.stderr.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return "err ffmpeg: no stdin or stderr".to_owned();
+            return Reply::err("ffmpeg: no stdin or stderr");
         };
         let stderr = drain_stderr(pipe);
         let (frames, received) = mpsc::sync_channel::<Arc<Vec<u8>>>(60);
@@ -1596,12 +1627,12 @@ where
             }
             Ok(())
         });
-        let reply = format!(
-            "ok recording {} {}x{}",
+        let reply = Reply::ok_with(format!(
+            "recording {} {}x{}",
             path.display(),
             size.width,
             size.height
-        );
+        ));
         self.recording = Some(Recording {
             window: id,
             path,
@@ -1896,7 +1927,7 @@ where
             if waiter.window != id {
                 return true;
             }
-            let _ = waiter.reply.send(window_closed(waiter.appear).to_owned());
+            let _ = waiter.reply.send(window_closed(waiter.appear));
             false
         });
         if self.recording.as_ref().is_some_and(|r| r.window == id)
@@ -1906,7 +1937,7 @@ where
             eprintln!(
                 "[remote] recording {}: {}",
                 path.display(),
-                recording.finish()
+                recording.finish().text()
             );
         }
         if !self.daemon && self.windows.is_empty() {
@@ -1979,19 +2010,23 @@ fn tasks_busy_until(tasks: &HashMap<u64, Instant>, now: Instant) -> Option<Insta
 
 /// What a target waiter answers when its window closes: whatever it waited
 /// to vanish is gone, whatever it waited for never comes.
-fn window_closed(appear: bool) -> &'static str {
-    if appear { "err window closed" } else { "ok" }
+fn window_closed(appear: bool) -> Reply {
+    if appear {
+        Reply::err("window closed")
+    } else {
+        Reply::ok()
+    }
 }
 
 /// The reply a target waiter gives now, or `None` while it keeps waiting.
-fn target_state(nodes: &[Node], target: &Target, appear: bool) -> Option<String> {
+fn target_state(nodes: &[Node], target: &Target, appear: bool) -> Option<Reply> {
     let first: Option<Rectangle> = nodes
         .iter()
         .filter(|n| target.matches(n))
         .find_map(|n| n.visible);
     match (appear, first) {
-        (true, Some(visible)) => Some(format!("ok {}", target::rect_words(visible))),
-        (false, None) => Some("ok".to_owned()),
+        (true, Some(visible)) => Some(Reply::ok_with(target::rect_words(visible))),
+        (false, None) => Some(Reply::ok()),
         _ => None,
     }
 }
@@ -2051,15 +2086,15 @@ impl Clipboard for MemoryClipboard {
 }
 
 /// Has the loop answer one command line.
-fn answer<M>(line: &str, inputs: &mpsc::Sender<Input<M>>) -> String {
+fn answer<M>(line: &str, inputs: &mpsc::Sender<Input<M>>) -> Reply {
     match Request::parse(line) {
-        Err(e) => format!("err {e}"),
+        Err(e) => Reply::err(e),
         Ok(request) => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if inputs.send(Input::Control(request, reply_tx)).is_err() {
-                "err exiting".to_owned()
+                Reply::err("exiting")
             } else {
-                reply_rx.recv().unwrap_or_else(|_| "err exiting".to_owned())
+                reply_rx.recv().unwrap_or_else(|_| Reply::err("exiting"))
             }
         }
     }
@@ -2074,7 +2109,7 @@ mod tests {
         assert_eq!(too_large(Size::new(8192.0, 1.0), 1.0), None);
         assert_eq!(
             too_large(Size::new(8193.0, 1.0), 1.0).as_deref(),
-            Some("err too large: physical 8193x1 exceeds 8192")
+            Some("too large: physical 8193x1 exceeds 8192")
         );
         assert_eq!(too_large(Size::new(4096.0, 4096.0), 2.0), None);
         assert!(too_large(Size::new(4097.0, 10.0), 2.0).is_some());
@@ -2085,7 +2120,7 @@ mod tests {
         assert_eq!(zoom_too_large(Size::new(1100, 720), 8), None);
         assert_eq!(
             zoom_too_large(Size::new(2200, 1440), 8).as_deref(),
-            Some("err zoom too large: 17600x11520")
+            Some("zoom too large: 17600x11520")
         );
         assert_eq!(zoom_too_large(Size::new(8192, 8192), 1), None);
     }
