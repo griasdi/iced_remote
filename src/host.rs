@@ -34,7 +34,7 @@ use iced_selector::Selector;
 use crate::args::HostArgs;
 use crate::channel::{self, Inflight};
 use crate::image::{self, Frame, physical, too_large};
-use crate::keys::{key_down_events, key_events, key_up_events};
+use crate::interact::{self, Pacing};
 use crate::protocol::{self, Command, Interaction, ProcessCommand, Request, Shot, WindowCommand};
 use crate::reply::Reply;
 use crate::target::{self, Node, Target};
@@ -1026,179 +1026,20 @@ where
         let _ = reply.send(answer);
     }
 
-    /// An interaction with the window `id`'s widgets.
+    /// An interaction with the window `id`'s widgets: plans it, then
+    /// delivers its events.
     fn interaction(&mut self, id: window::Id, interaction: Interaction) -> Reply {
-        match interaction {
-            Interaction::Move { to, over } if over.is_zero() => {
-                self.pointer(id, vec![moved(to)], Duration::ZERO);
-                Reply::ok()
-            }
-            Interaction::Move { to, over } => {
-                let from = self.win(id).and_then(|w| w.cursor.position()).unwrap_or(to);
-                let steps = u32::try_from(over.as_millis() / 16)
-                    .unwrap_or(u32::MAX)
-                    .max(1);
-                self.pointer(id, path(from, to, steps).collect(), over / steps);
-                Reply::ok()
-            }
-            Interaction::Down(button) => {
-                self.pointer(id, vec![pressed(button)], Duration::ZERO);
-                Reply::ok()
-            }
-            Interaction::Up(button) => {
-                self.pointer(id, vec![released(button)], Duration::ZERO);
-                Reply::ok()
-            }
-            Interaction::Click(at, button, modifiers) => {
-                self.click(id, at, button, modifiers);
-                Reply::ok()
-            }
-            Interaction::DoubleClick(at) => {
-                self.pointer(
-                    id,
-                    vec![
-                        moved(at),
-                        pressed(mouse::Button::Left),
-                        released(mouse::Button::Left),
-                        pressed(mouse::Button::Left),
-                        released(mouse::Button::Left),
-                    ],
-                    Duration::ZERO,
-                );
-                Reply::ok()
-            }
-            Interaction::Drag {
-                from,
-                to,
-                steps,
-                over,
-            } => {
-                let events: Vec<Event> = [moved(from), pressed(mouse::Button::Left)]
-                    .into_iter()
-                    .chain(path(from, to, steps))
-                    .chain([released(mouse::Button::Left)])
-                    .collect();
-                self.pointer(id, events, over / steps);
-                Reply::ok()
-            }
-            Interaction::Scroll { at, dx, dy } => {
-                self.pointer(
-                    id,
-                    vec![
-                        moved(at),
-                        Event::Mouse(mouse::Event::WheelScrolled {
-                            delta: mouse::ScrollDelta::Lines { x: dx, y: dy },
-                        }),
-                    ],
-                    Duration::ZERO,
-                );
-                Reply::ok()
-            }
-            Interaction::Key(keystroke) => {
-                self.input(id, key_events(&keystroke, self.held));
-                Reply::ok()
-            }
-            Interaction::KeyDown(keystroke) => {
-                self.held |= keystroke.modifiers;
-                self.input(id, key_down_events(&keystroke, self.held));
-                Reply::ok()
-            }
-            Interaction::KeyUp(keystroke) => {
-                self.held -= keystroke.modifiers;
-                self.input(id, key_up_events(&keystroke, self.held));
-                Reply::ok()
-            }
-            Interaction::Type { keystrokes, any } => {
-                let refused = if any {
-                    None
-                } else {
-                    target::typing_focus(&self.inventory(id)).err()
-                };
-                match refused {
-                    Some(e) => Reply::err(e),
-                    None => {
-                        let events: Vec<Event> = keystrokes
-                            .iter()
-                            .flat_map(|k| key_events(k, self.held))
-                            .collect();
-                        self.input(id, events);
-                        Reply::ok()
-                    }
-                }
-            }
-            Interaction::Tap { target, nth } => {
-                let nodes = self.inventory(id);
-                match target::pick(&nodes, &target, nth) {
-                    Ok(node) => {
-                        let (x, y) = target::centre(node.rect());
-                        self.click(
-                            id,
-                            Point::new(x, y),
-                            mouse::Button::Left,
-                            Modifiers::empty(),
-                        );
-                        Reply::ok_with(format!("{x} {y}"))
-                    }
-                    Err(e) => Reply::err(e),
-                }
-            }
-            Interaction::Hover { target, nth } => {
-                let nodes = self.inventory(id);
-                match target::pick(&nodes, &target, nth) {
-                    Ok(node) => {
-                        let (x, y) = target::centre(node.rect());
-                        self.pointer(id, vec![moved(Point::new(x, y))], Duration::ZERO);
-                        Reply::ok_with(format!("{x} {y}"))
-                    }
-                    Err(e) => Reply::err(e),
-                }
-            }
-            Interaction::Find { target, nth } => {
-                let nodes = self.inventory(id);
-                match target::pick(&nodes, &target, nth) {
-                    Ok(node) => Reply::ok_with(target::rect_words(node.rect())),
-                    Err(e) => Reply::err(e),
-                }
-            }
-            Interaction::FindAll(target) => {
-                let nodes = self.inventory(id);
-                let lines: Vec<String> = nodes
-                    .iter()
-                    .filter(|n| target.matches(n))
-                    .map(|n| {
-                        let words = target::rect_words(n.rect());
-                        if n.visible.is_some() {
-                            words
-                        } else {
-                            format!("{words} hidden")
-                        }
-                    })
-                    .collect();
-                if lines.is_empty() {
-                    Reply::err(target::not_found(&nodes, &target))
-                } else {
-                    Reply::list(lines)
-                }
-            }
-            Interaction::Tree { all } => {
-                let nodes = self.inventory(id);
-                let lines = target::shown(&nodes, all)
-                    .into_iter()
-                    .map(|(i, node)| target::node_line(i, node))
-                    .collect();
-                Reply::list(lines)
-            }
-            Interaction::Drop(path) => {
-                self.input(
-                    id,
-                    [
-                        Event::Window(window::Event::FileHovered(path.clone())),
-                        Event::Window(window::Event::FileDropped(path)),
-                    ],
-                );
-                Reply::ok()
+        let cursor = self.win(id).and_then(|w| w.cursor.position());
+        let held = self.held;
+        let plan = interact::plan(interaction, held, cursor, || self.inventory(id));
+        self.held = plan.held;
+        if !plan.events.is_empty() {
+            match plan.pacing {
+                Pacing::Batch => self.input(id, plan.events),
+                Pacing::Pointer(interval) => self.pointer(id, plan.events, interval),
             }
         }
+        plan.reply
     }
 }
 
@@ -1259,22 +1100,6 @@ where
         if let Some((reply, answer)) = self.waits.target(wait, &nodes, now, reply) {
             let _ = reply.send(answer);
         }
-    }
-
-    fn click(&mut self, id: window::Id, at: Point, button: mouse::Button, modifiers: Modifiers) {
-        let mut events = vec![moved(at), pressed(button), released(button)];
-        if !modifiers.is_empty() {
-            events.insert(
-                0,
-                Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-                    modifiers | self.held,
-                )),
-            );
-            events.push(Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-                self.held,
-            )));
-        }
-        self.pointer(id, events, Duration::ZERO);
     }
 
     /// Delivers input one event at a time, as a window would across frames,
@@ -1871,29 +1696,6 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Light => "light",
         Mode::Dark | Mode::None => "dark",
     }
-}
-
-fn moved(position: Point) -> Event {
-    Event::Mouse(mouse::Event::CursorMoved { position })
-}
-
-fn pressed(button: mouse::Button) -> Event {
-    Event::Mouse(mouse::Event::ButtonPressed(button))
-}
-
-fn released(button: mouse::Button) -> Event {
-    Event::Mouse(mouse::Event::ButtonReleased(button))
-}
-
-/// `steps` evenly spaced moves from `from` (exclusive) to `to` (inclusive).
-fn path(from: Point, to: Point, steps: u32) -> impl Iterator<Item = Event> {
-    (1..=steps).map(move |i| {
-        let t = i as f32 / steps as f32;
-        moved(Point::new(
-            from.x + (to.x - from.x) * t,
-            from.y + (to.y - from.y) * t,
-        ))
-    })
 }
 
 /// The clipboard a window would share with the desktop, kept in memory so a
