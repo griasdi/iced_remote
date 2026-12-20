@@ -19,13 +19,16 @@ Two things live here:
 | `src/lib.rs` | public API: `Remote`, `run`, `is_headless`, `app_args`, `cli` |
 | `src/remote.rs` | `Remote` builder, argv dispatch (`ctl` / `--headless` / windowed) |
 | `src/args.rs` | host flags, `app_args` stripping |
-| `src/protocol.rs` | `Command`, request parser, `USAGE` table, option splitting |
+| `src/protocol.rs` | command catalogue, `Command` by scope, request parser, option splitting |
+| `src/reply.rs` | `Reply`: the only writer and reader of the `ok`/`err` prefix |
 | `src/keys.rs` | `Keystroke`, key names and aliases, keyboard events |
 | `src/target.rs` | target grammar, widget inventory nodes, filtering, node lines, match errors |
 | `src/host.rs` | headless loop generic over `iced::Program` |
+| `src/waits.rs` | `wait-idle`, `wait-for`, `wait-gone`: answers and deadlines |
+| `src/interact.rs` | interactions planned as input events, pacing and reply, without a renderer |
 | `src/channel.rs` | transport (Unix socket / named pipe), multi-line replies |
 | `src/client.rs` | `ctl` client: connect retry, batch mode, path resolution |
-| `src/image.rs` | PNG I/O, crop, zoom, annotation, pointer sprite, contact sheet |
+| `src/image.rs` | PNG I/O, crop, zoom, annotation, screenshot pipeline and pixel limits, pointer sprite, contact sheet |
 | `src/cli.rs`, `src/bin/iced-remote.rs` | standalone binary |
 | `examples/demo.rs` | demo app exercising every protocol path |
 | `examples/multiwin.rs` | daemon with two windows, for window selection |

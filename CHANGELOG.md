@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `clip` with an empty clipboard text answers `ok` instead of `ok ` with a
+  trailing space.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added
