@@ -33,7 +33,7 @@ use iced_selector::Selector;
 
 use crate::args::HostArgs;
 use crate::channel::{self, Inflight};
-use crate::image::{self, Frame};
+use crate::image::{self, Frame, physical, too_large};
 use crate::keys::{key_down_events, key_events, key_up_events};
 use crate::protocol::{self, Command, Interaction, ProcessCommand, Request, Shot, WindowCommand};
 use crate::reply::Reply;
@@ -66,10 +66,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long dropping the app's state may take at exit before the process
 /// ends anyway.
 const EXIT_WATCHDOG: Duration = Duration::from_secs(5);
-/// The longest side, in physical pixels, of a window and so of a screenshot.
-pub(crate) const MAX_PHYSICAL: u32 = 8192;
-/// The most pixels a zoomed screenshot may have.
-const MAX_ZOOMED_PIXELS: u64 = 64_000_000;
 /// Frame rate of `record`.
 const RECORD_FPS: u32 = 30;
 
@@ -290,32 +286,6 @@ impl WindowState {
             window::RedrawRequest::Wait => false,
         }
     }
-}
-
-/// The frame size of a window of OS-logical `size` at `os_scale`.
-fn physical(size: Size, os_scale: f32) -> Size<u32> {
-    Size::new(
-        (size.width * os_scale).round().max(1.0) as u32,
-        (size.height * os_scale).round().max(1.0) as u32,
-    )
-}
-
-/// The error for a window whose frame would pass `MAX_PHYSICAL` on a side.
-fn too_large(size: Size, os_scale: f32) -> Option<String> {
-    let p = physical(size, os_scale);
-    (p.width > MAX_PHYSICAL || p.height > MAX_PHYSICAL).then(|| {
-        format!(
-            "too large: physical {}x{} exceeds {MAX_PHYSICAL}",
-            p.width, p.height
-        )
-    })
-}
-
-/// The error for a screenshot whose zoomed frame would pass `MAX_ZOOMED_PIXELS`.
-fn zoom_too_large(size: Size<u32>, zoom: u32) -> Option<String> {
-    let w = u64::from(size.width) * u64::from(zoom);
-    let h = u64::from(size.height) * u64::from(zoom);
-    (zoom > 1 && w * h > MAX_ZOOMED_PIXELS).then(|| format!("zoom too large: {w}x{h}"))
 }
 
 /// `size` limited to the window's `min_size` and `max_size`.
@@ -1296,10 +1266,9 @@ where
             }
             Interaction::Tree { all } => {
                 let nodes = self.inventory(id);
-                let lines = target::filtered(&nodes, all)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, node)| target::node_line(i + 1, node))
+                let lines = target::shown(&nodes, all)
+                    .into_iter()
+                    .map(|(i, node)| target::node_line(i, node))
                     .collect();
                 Reply::list(lines)
             }
@@ -1518,45 +1487,18 @@ where
         }
     }
 
-    /// Render, annotate, crop, zoom, write.
+    /// Render, then the screenshot pipeline.
     fn screenshot_command(&mut self, id: window::Id, shot: Shot) -> Reply {
         let scale = self.total_scale(id);
-        let Some(mut frame) = self.render(id, !shot.no_pointer) else {
+        let Some(frame) = self.render(id, !shot.no_pointer) else {
             return Reply::err("window closed");
         };
-        let mut lines = Vec::new();
-        if shot.annotate {
-            let nodes = self.inventory(id);
-            let shown = target::filtered(&nodes, false);
-            let mut boxes = Vec::new();
-            for (i, node) in shown.iter().enumerate() {
-                if let Some(visible) = node.visible {
-                    boxes.push((i + 1, visible, node.kind.color()));
-                    lines.push(target::node_line(i + 1, node));
-                }
-            }
-            image::annotate(&mut frame, &boxes, scale);
-        }
-        if let Some(rect) = shot.crop {
-            frame = match image::crop(&frame, rect, scale) {
-                Ok(frame) => frame,
-                Err(e) => return Reply::err(e),
-            };
-        }
-        if let Some(e) = zoom_too_large(frame.size, shot.zoom) {
-            return Reply::err(e);
-        }
-        let frame = image::zoom(&frame, shot.zoom);
-        if let Err(e) = image::write_png(&shot.path, &frame) {
-            return Reply::err(format!("{}: {e}", shot.path.display()));
-        }
-        let head = format!(
-            "{} {}x{} scale {scale}",
-            shot.path.display(),
-            frame.size.width,
-            frame.size.height
-        );
-        Reply::ok_lines(head, lines)
+        let nodes = if shot.annotate {
+            self.inventory(id)
+        } else {
+            Vec::new()
+        };
+        image::screenshot(frame, scale, &shot, &nodes)
     }
 
     /// Draws a frame of the window and reads it back as RGBA; `None` once the
@@ -2124,27 +2066,6 @@ fn answer<M>(line: &str, inputs: &mpsc::Sender<Input<M>>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn too_large_checks_the_physical_size() {
-        assert_eq!(too_large(Size::new(8192.0, 1.0), 1.0), None);
-        assert_eq!(
-            too_large(Size::new(8193.0, 1.0), 1.0).as_deref(),
-            Some("too large: physical 8193x1 exceeds 8192")
-        );
-        assert_eq!(too_large(Size::new(4096.0, 4096.0), 2.0), None);
-        assert!(too_large(Size::new(4097.0, 10.0), 2.0).is_some());
-    }
-
-    #[test]
-    fn zoom_too_large_checks_the_zoomed_pixels() {
-        assert_eq!(zoom_too_large(Size::new(1100, 720), 8), None);
-        assert_eq!(
-            zoom_too_large(Size::new(2200, 1440), 8).as_deref(),
-            Some("zoom too large: 17600x11520")
-        );
-        assert_eq!(zoom_too_large(Size::new(8192, 8192), 1), None);
-    }
 
     #[test]
     fn young_tasks_keep_idle_busy_old_ones_do_not() {

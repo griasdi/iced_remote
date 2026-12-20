@@ -206,26 +206,47 @@ pub(crate) fn dedupe(nodes: Vec<Node>) -> Vec<Node> {
     kept
 }
 
-/// The nodes `tree` and `--annotate` show: anonymous containers only when
-/// nothing else lies inside them, so layout rows and columns drop out while
-/// an icon-only button stays addressable.
-pub(crate) fn filtered(nodes: &[Node], all: bool) -> Vec<&Node> {
-    if all {
-        return nodes.iter().collect();
-    }
-    nodes
+/// The nodes `tree` and `--annotate` show, numbered from 1: anonymous
+/// containers only when nothing else lies inside them, so layout rows and
+/// columns drop out while an icon-only button stays addressable.
+pub(crate) fn shown(nodes: &[Node], all: bool) -> Vec<(usize, &Node)> {
+    let kept = nodes
         .iter()
         .enumerate()
         .filter(|(i, node)| {
-            node.kind != Kind::Container
+            all || node.kind != Kind::Container
                 || node.id.is_some()
                 || !nodes
                     .iter()
                     .enumerate()
                     .any(|(j, other)| j != *i && inside(other.bounds, node.bounds))
         })
-        .map(|(_, node)| node)
-        .collect()
+        .map(|(_, node)| node);
+    (1..).zip(kept).collect()
+}
+
+/// A test node with its visible bounds equal to `rect`.
+#[cfg(test)]
+pub(crate) fn node(
+    kind: Kind,
+    id: Option<&'static str>,
+    rect: (f32, f32, f32, f32),
+    text: Option<&str>,
+) -> Node {
+    let bounds = Rectangle::new(
+        iced::Point::new(rect.0, rect.1),
+        iced::Size::new(rect.2, rect.3),
+    );
+    Node {
+        kind,
+        raw_id: id.map(widget::Id::new),
+        id: id.map(str::to_owned),
+        bounds,
+        visible: Some(bounds),
+        text: text.map(str::to_owned),
+        focused: false,
+        scroll: None,
+    }
 }
 
 fn inside(inner: Rectangle, outer: Rectangle) -> bool {
@@ -449,28 +470,6 @@ pub(crate) fn typing_focus(nodes: &[Node]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn node(
-        kind: Kind,
-        id: Option<&'static str>,
-        rect: (f32, f32, f32, f32),
-        text: Option<&str>,
-    ) -> Node {
-        let bounds = Rectangle::new(
-            iced::Point::new(rect.0, rect.1),
-            iced::Size::new(rect.2, rect.3),
-        );
-        Node {
-            kind,
-            raw_id: id.map(widget::Id::new),
-            id: id.map(str::to_owned),
-            bounds,
-            visible: Some(bounds),
-            text: text.map(str::to_owned),
-            focused: false,
-            scroll: None,
-        }
-    }
-
     #[test]
     fn id_label_reads_custom_and_skips_unique() {
         assert_eq!(id_label(&widget::Id::new("name")).as_deref(), Some("name"));
@@ -613,19 +612,19 @@ mod tests {
                 None,
             ),
         ];
-        let shown: Vec<_> = filtered(&nodes, false)
-            .into_iter()
-            .map(|n| (n.kind, n.bounds.x))
-            .collect();
+        let kept = shown(&nodes, false);
         assert_eq!(
-            shown,
+            kept.iter()
+                .map(|(_, n)| (n.kind, n.bounds.x))
+                .collect::<Vec<_>>(),
             [
                 (Kind::Text, 10.0),
                 (Kind::Container, 50.0),
                 (Kind::Container, 0.0)
             ]
         );
-        assert_eq!(filtered(&nodes, true).len(), 4);
+        assert_eq!(kept.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(shown(&nodes, true).len(), 4);
     }
 
     #[test]

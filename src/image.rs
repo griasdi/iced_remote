@@ -8,6 +8,77 @@ use std::path::Path;
 use font8x8::UnicodeFonts;
 use iced::{Point, Rectangle, Size};
 
+use crate::protocol::Shot;
+use crate::reply::Reply;
+use crate::target::{self, Node};
+
+/// The longest side, in physical pixels, of a window and so of a screenshot.
+pub(crate) const MAX_PHYSICAL: u32 = 8192;
+/// The most pixels a zoomed screenshot may have.
+const MAX_ZOOMED_PIXELS: u64 = 64_000_000;
+
+/// The frame size of a window of OS-logical `size` at `os_scale`.
+pub(crate) fn physical(size: Size, os_scale: f32) -> Size<u32> {
+    Size::new(
+        (size.width * os_scale).round().max(1.0) as u32,
+        (size.height * os_scale).round().max(1.0) as u32,
+    )
+}
+
+/// The error for a window whose frame would pass `MAX_PHYSICAL` on a side.
+pub(crate) fn too_large(size: Size, os_scale: f32) -> Option<String> {
+    let p = physical(size, os_scale);
+    (p.width > MAX_PHYSICAL || p.height > MAX_PHYSICAL).then(|| {
+        format!(
+            "too large: physical {}x{} exceeds {MAX_PHYSICAL}",
+            p.width, p.height
+        )
+    })
+}
+
+/// The error for a screenshot whose zoomed frame would pass `MAX_ZOOMED_PIXELS`.
+fn zoom_too_large(size: Size<u32>, zoom: u32) -> Option<String> {
+    let w = u64::from(size.width) * u64::from(zoom);
+    let h = u64::from(size.height) * u64::from(zoom);
+    (zoom > 1 && w * h > MAX_ZOOMED_PIXELS).then(|| format!("zoom too large: {w}x{h}"))
+}
+
+/// Annotates (`nodes` are read only for `--annotate`), crops, zooms and writes
+/// `frame` as `shot` asks: `ok PATH WxH scale S`, then the annotated node lines.
+pub(crate) fn screenshot(mut frame: Frame, scale: f32, shot: &Shot, nodes: &[Node]) -> Reply {
+    let mut lines = Vec::new();
+    if shot.annotate {
+        let mut boxes = Vec::new();
+        for (i, node) in target::shown(nodes, false) {
+            if let Some(visible) = node.visible {
+                boxes.push((i, visible, node.kind.color()));
+                lines.push(target::node_line(i, node));
+            }
+        }
+        annotate(&mut frame, &boxes, scale);
+    }
+    if let Some(rect) = shot.crop {
+        frame = match crop(&frame, rect, scale) {
+            Ok(frame) => frame,
+            Err(e) => return Reply::err(e),
+        };
+    }
+    if let Some(e) = zoom_too_large(frame.size, shot.zoom) {
+        return Reply::err(e);
+    }
+    let frame = zoom(&frame, shot.zoom);
+    if let Err(e) = write_png(&shot.path, &frame) {
+        return Reply::err(format!("{}: {e}", shot.path.display()));
+    }
+    let head = format!(
+        "{} {}x{} scale {scale}",
+        shot.path.display(),
+        frame.size.width,
+        frame.size.height
+    );
+    Reply::ok_lines(head, lines)
+}
+
 /// An RGBA8 frame, rows top to bottom.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Frame {
@@ -371,6 +442,58 @@ pub(crate) fn sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::{Kind, node};
+
+    #[test]
+    fn too_large_checks_the_physical_size() {
+        assert_eq!(too_large(Size::new(8192.0, 1.0), 1.0), None);
+        assert_eq!(
+            too_large(Size::new(8193.0, 1.0), 1.0).as_deref(),
+            Some("too large: physical 8193x1 exceeds 8192")
+        );
+        assert_eq!(too_large(Size::new(4096.0, 4096.0), 2.0), None);
+        assert!(too_large(Size::new(4097.0, 10.0), 2.0).is_some());
+    }
+
+    #[test]
+    fn zoom_too_large_checks_the_zoomed_pixels() {
+        assert_eq!(zoom_too_large(Size::new(1100, 720), 8), None);
+        assert_eq!(
+            zoom_too_large(Size::new(2200, 1440), 8).as_deref(),
+            Some("zoom too large: 17600x11520")
+        );
+        assert_eq!(zoom_too_large(Size::new(8192, 8192), 1), None);
+    }
+
+    #[test]
+    fn screenshot_annotates_crops_zooms_and_numbers_like_tree() {
+        let frame = Frame::new(Size::new(4, 4), [0, 0, 0, 255]);
+        let mut hidden = node(Kind::Text, None, (0.0, 0.0, 2.0, 2.0), Some("B"));
+        hidden.visible = None;
+        let nodes = [
+            hidden,
+            node(Kind::Text, None, (0.0, 0.0, 2.0, 2.0), Some("A")),
+        ];
+        let path =
+            std::env::temp_dir().join(format!("iced-remote-shot-{}.png", std::process::id()));
+        let shot = Shot {
+            path: path.clone(),
+            annotate: true,
+            crop: Some(Rectangle::new(Point::new(1.0, 1.0), Size::new(2.0, 2.0))),
+            zoom: 2,
+            no_pointer: false,
+        };
+        let reply = screenshot(frame, 1.0, &shot, &nodes);
+        assert_eq!(
+            reply.text(),
+            format!(
+                "ok {} 4x4 scale 1\n2 text at 1,1 box 0 0 2 2 text=\"A\"",
+                path.display()
+            )
+        );
+        assert_eq!(read_png(&path).unwrap().size, Size::new(4, 4));
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn frame(w: u32, h: u32) -> Frame {
         let mut f = Frame::new(Size::new(w, h), [0, 0, 0, 255]);

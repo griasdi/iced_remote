@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use iced::Size;
 
-use crate::host::MAX_PHYSICAL;
+use crate::image::MAX_PHYSICAL;
 use crate::protocol::{parse_appearance, parse_extent, parse_scale};
 
 /// The renderer without `--backend`: the GPU one when compiled in. A backend
