@@ -67,6 +67,7 @@ mod protocol;
 mod remote;
 mod reply;
 mod target;
+mod waits;
 
 pub mod cli;
 

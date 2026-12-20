@@ -23,7 +23,7 @@ use iced::advanced::widget::Operation;
 use iced::advanced::widget::operation::{self, Outcome};
 use iced::keyboard::Modifiers;
 use iced::theme::{Base, Mode};
-use iced::{Event, Point, Program, Rectangle, Size, event, mouse};
+use iced::{Event, Point, Program, Size, event, mouse};
 use iced_futures::futures::StreamExt;
 use iced_futures::futures::channel::mpsc as futures_mpsc;
 use iced_futures::{Executor, Runtime, subscription};
@@ -38,6 +38,7 @@ use crate::keys::{key_down_events, key_events, key_up_events};
 use crate::protocol::{self, Command, Interaction, ProcessCommand, Request, Shot, WindowCommand};
 use crate::reply::Reply;
 use crate::target::{self, Node, Target};
+use crate::waits::{self, Activity, IdleWait, TargetWait, Waits};
 
 /// The frame interval while the interface asks for the next frame.
 const FRAME: Duration = Duration::from_millis(16);
@@ -47,18 +48,6 @@ const FRAME: Duration = Duration::from_millis(16);
 const SETTLE: Duration = Duration::from_millis(10);
 /// The most an input command waits for that quiet.
 const SETTLE_MAX: Duration = Duration::from_millis(250);
-/// How long only redraws may keep `wait-idle` busy before it answers
-/// `ok animating`.
-const ANIMATING_AFTER: Duration = Duration::from_secs(1);
-/// How long a running task keeps `wait-idle` from answering `ok idle` or
-/// `ok animating`; a task that runs longer, or never ends, stops counting.
-const TASK_BUSY_MAX: Duration = Duration::from_secs(5);
-/// How long after an update the interface still counts as redrawing: a
-/// `window::frames()` loop answers each frame with a message, and between the
-/// frame and that message no redraw is pending.
-const UPDATE_GAP: Duration = Duration::from_millis(50);
-/// How often `wait-for` and `wait-gone` look at the interface.
-const TARGET_POLL: Duration = Duration::from_millis(50);
 /// How long `quit` lets an app that handles close requests itself take.
 const QUIT_GRACE: Duration = Duration::from_secs(5);
 /// How long the exit waits for connections to write their last reply.
@@ -221,9 +210,7 @@ struct Host<A: Program> {
     last_activity: Instant,
     /// When `update` last ran, heartbeat or not.
     last_update: Instant,
-    idle_waiters: Vec<IdleWaiter>,
-    target_waiters: Vec<TargetWaiter>,
-    last_target_check: Instant,
+    waits: Waits<mpsc::Sender<Reply>>,
     /// Commands that arrived while an input command was settling.
     queued: VecDeque<(Request, mpsc::Sender<Reply>)>,
     /// `quit` is answered once the loop has actually ended.
@@ -298,23 +285,6 @@ fn clamp(settings: &window::Settings, size: Size) -> Size {
         size = Size::new(size.width.min(max.width), size.height.min(max.height));
     }
     size
-}
-
-struct IdleWaiter {
-    quiet: Duration,
-    /// How long past the quiet time the waiter lasts.
-    timeout: Duration,
-    since: Instant,
-    reply: mpsc::Sender<Reply>,
-}
-
-/// A `wait-for` (`appear`) or `wait-gone`.
-struct TargetWaiter {
-    window: window::Id,
-    target: Target,
-    appear: bool,
-    deadline: Instant,
-    reply: mpsc::Sender<Reply>,
 }
 
 /// A running `record`: frames go through a bounded channel to a thread that
@@ -431,9 +401,7 @@ where
             },
             last_activity: now,
             last_update: now,
-            idle_waiters: Vec::new(),
-            target_waiters: Vec::new(),
-            last_target_check: now,
+            waits: Waits::new(now),
             queued: VecDeque::new(),
             quit_replies: Vec::new(),
             quit_deadline: None,
@@ -594,8 +562,7 @@ where
             }
             self.frame();
             self.capture();
-            self.answer_idle_waiters();
-            self.answer_target_waiters();
+            self.answer_waits();
         }
     }
 
@@ -609,11 +576,8 @@ where
         for reply in self.quit_replies.drain(..) {
             let _ = reply.send(bye.clone());
         }
-        for waiter in self.idle_waiters.drain(..) {
-            let _ = waiter.reply.send(Reply::err("exiting"));
-        }
-        for waiter in self.target_waiters.drain(..) {
-            let _ = waiter.reply.send(Reply::err("exiting"));
+        for reply in self.waits.drain() {
+            let _ = reply.send(Reply::err("exiting"));
         }
         for (_, reply) in self.queued.drain(..) {
             let _ = reply.send(Reply::err("exiting"));
@@ -795,27 +759,11 @@ where
                 window::RedrawRequest::Wait => None,
             })
             .min();
-        let idle = self.idle_waiters.iter().flat_map(|w| {
-            let quiet_at = self.last_activity.max(w.since) + w.quiet;
-            // Only instants still ahead: one that has passed and did not
-            // answer the waiter would make the loop spin.
-            [
-                quiet_at,
-                self.last_update + UPDATE_GAP,
-                quiet_at + ANIMATING_AFTER,
-                w.since + w.quiet + w.timeout,
-            ]
-            .into_iter()
-            .filter(move |at| *at > now)
-        });
-        let tasks = if self.idle_waiters.is_empty() {
+        let waits = if self.waits.is_empty() {
             None
         } else {
-            tasks_busy_until(&self.tasks, now)
+            self.waits.next_deadline(now, &self.activity(now))
         };
-        let check =
-            (!self.target_waiters.is_empty()).then_some(self.last_target_check + TARGET_POLL);
-        let deadlines = self.target_waiters.iter().map(|w| w.deadline);
         let capture = self
             .recording
             .as_ref()
@@ -824,80 +772,46 @@ where
         frame
             .into_iter()
             .chain(capture)
-            .chain(idle)
-            .chain(check)
-            .chain(tasks)
-            .chain(deadlines)
+            .chain(waits)
             .chain(self.quit_deadline)
             .min()
             .map(|at| at.saturating_duration_since(now))
     }
 
-    /// `ok idle` once nothing but heartbeats happened for the quiet time, no
-    /// frame is pending and no task is running; `ok animating` when only
-    /// redraws kept it busy for another second; `err timeout` once the
-    /// timeout has passed on top of the quiet time, with real activity in
-    /// between.
-    fn answer_idle_waiters(&mut self) {
-        if self.idle_waiters.is_empty() {
-            return;
+    /// What the waits read about the host at `now`.
+    fn activity(&self, now: Instant) -> Activity {
+        Activity {
+            last_activity: self.last_activity,
+            last_update: self.last_update,
+            redraw_due: self.redraw_due(now),
+            busy_until: waits::busy_until(&self.tasks, now),
         }
-        let now = Instant::now();
-        let redraw_due = self.redraw_due(now) || now < self.last_update + UPDATE_GAP;
-        let busy = tasks_busy(&self.tasks, now);
-        let last_activity = self.last_activity;
-        self.idle_waiters.retain(|waiter| {
-            let quiet_at = last_activity.max(waiter.since) + waiter.quiet;
-            let answer = if now >= quiet_at && !redraw_due && !busy {
-                Reply::ok_with("idle")
-            } else if now >= quiet_at + ANIMATING_AFTER && !busy {
-                Reply::ok_with("animating")
-            } else if now >= waiter.since + waiter.quiet + waiter.timeout {
-                Reply::err("timeout")
-            } else {
-                return true;
-            };
-            let _ = waiter.reply.send(answer);
-            false
-        });
     }
 
-    fn answer_target_waiters(&mut self) {
-        if self.target_waiters.is_empty() {
+    /// Sends every wait answered now, looking at the interfaces the target
+    /// waits need when their poll is due.
+    fn answer_waits(&mut self) {
+        if self.waits.is_empty() {
             return;
         }
         let now = Instant::now();
-        let expired = self.target_waiters.iter().any(|w| now >= w.deadline);
-        if now < self.last_target_check + TARGET_POLL && !expired {
-            return;
-        }
-        self.last_target_check = now;
-        let mut inventories: Vec<(window::Id, Vec<Node>)> = Vec::new();
-        for i in 0..self.target_waiters.len() {
-            let id = self.target_waiters[i].window;
-            if self.win(id).is_some() && !inventories.iter().any(|(seen, _)| *seen == id) {
-                let nodes = self.inventory(id);
-                inventories.push((id, nodes));
-            }
-        }
-        self.target_waiters.retain(|waiter| {
-            let nodes = inventories
-                .iter()
-                .find(|(id, _)| *id == waiter.window)
-                .map(|(_, nodes)| nodes);
-            let answer = match nodes {
-                None => window_closed(waiter.appear),
-                Some(nodes) => match target_state(nodes, &waiter.target, waiter.appear) {
-                    Some(answer) => answer,
-                    None if now >= waiter.deadline => {
-                        Reply::err(target::wait_timeout(nodes, &waiter.target, waiter.appear))
+        let inventories = match self.waits.poll_windows(now) {
+            Some(ids) => {
+                let mut inventories = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if self.win(id).is_some() {
+                        let nodes = self.inventory(id);
+                        inventories.push((id, nodes));
                     }
-                    None => return true,
-                },
-            };
-            let _ = waiter.reply.send(answer);
-            false
-        });
+                }
+                Some(inventories)
+            }
+            None => None,
+        };
+        let activity = self.activity(now);
+        for (reply, answer) in self.waits.answer(now, &activity, inventories.as_deref()) {
+            let _ = reply.send(answer);
+        }
     }
 
     fn control(&mut self, request: Request, reply: mpsc::Sender<Reply>) {
@@ -932,12 +846,14 @@ where
             ProcessCommand::Windows => self.windows(),
             ProcessCommand::Info => self.info(window),
             ProcessCommand::WaitIdle { quiet, timeout } => {
-                self.idle_waiters.push(IdleWaiter {
-                    quiet,
-                    timeout,
-                    since: Instant::now(),
+                self.waits.idle(
+                    IdleWait {
+                        quiet,
+                        timeout,
+                        since: Instant::now(),
+                    },
                     reply,
-                });
+                );
                 return;
             }
             ProcessCommand::RecordStop => match self.recording.take() {
@@ -1323,7 +1239,7 @@ where
     }
 
     /// Answers at once when the target is already there (or gone), and
-    /// leaves a waiter for the loop otherwise.
+    /// leaves a wait for the loop otherwise.
     fn wait_target(
         &mut self,
         id: window::Id,
@@ -1333,18 +1249,16 @@ where
         reply: mpsc::Sender<Reply>,
     ) {
         let nodes = self.inventory(id);
-        if let Some(answer) = target_state(&nodes, &target, appear) {
-            let _ = reply.send(answer);
-            return;
-        }
-        self.last_target_check = Instant::now();
-        self.target_waiters.push(TargetWaiter {
+        let now = Instant::now();
+        let wait = TargetWait {
             window: id,
             target,
             appear,
-            deadline: Instant::now() + timeout,
-            reply,
-        });
+            deadline: now + timeout,
+        };
+        if let Some((reply, answer)) = self.waits.target(wait, &nodes, now, reply) {
+            let _ = reply.send(answer);
+        }
     }
 
     fn click(&mut self, id: window::Id, at: Point, button: mouse::Button, modifiers: Modifiers) {
@@ -1886,13 +1800,9 @@ where
             event: Event::Window(window::Event::Closed),
             status: event::Status::Ignored,
         });
-        self.target_waiters.retain(|waiter| {
-            if waiter.window != id {
-                return true;
-            }
-            let _ = waiter.reply.send(window_closed(waiter.appear));
-            false
-        });
+        for (reply, answer) in self.waits.window_closed(id) {
+            let _ = reply.send(answer);
+        }
         if self.recording.as_ref().is_some_and(|r| r.window == id)
             && let Some(recording) = self.recording.take()
         {
@@ -1953,44 +1863,6 @@ fn window_action_name(action: &iced_runtime::window::Action) -> &'static str {
         Window::RedrawAll => "RedrawAll",
         Window::RelayoutAll => "RelayoutAll",
         _ => "unknown",
-    }
-}
-
-/// Whether a task started within `TASK_BUSY_MAX` of `now` is still running.
-fn tasks_busy(tasks: &HashMap<u64, Instant>, now: Instant) -> bool {
-    tasks_busy_until(tasks, now).is_some()
-}
-
-/// When the last task that counts as running stops counting, or `None` if
-/// none does.
-fn tasks_busy_until(tasks: &HashMap<u64, Instant>, now: Instant) -> Option<Instant> {
-    tasks
-        .values()
-        .map(|&started| started + TASK_BUSY_MAX)
-        .filter(|&until| until > now)
-        .max()
-}
-
-/// What a target waiter answers when its window closes: whatever it waited
-/// to vanish is gone, whatever it waited for never comes.
-fn window_closed(appear: bool) -> Reply {
-    if appear {
-        Reply::err("window closed")
-    } else {
-        Reply::ok()
-    }
-}
-
-/// The reply a target waiter gives now, or `None` while it keeps waiting.
-fn target_state(nodes: &[Node], target: &Target, appear: bool) -> Option<Reply> {
-    let first: Option<Rectangle> = nodes
-        .iter()
-        .filter(|n| target.matches(n))
-        .find_map(|n| n.visible);
-    match (appear, first) {
-        (true, Some(visible)) => Some(Reply::ok_with(target::rect_words(visible))),
-        (false, None) => Some(Reply::ok()),
-        _ => None,
     }
 }
 
@@ -2066,22 +1938,6 @@ fn answer<M>(line: &str, inputs: &mpsc::Sender<Input<M>>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn young_tasks_keep_idle_busy_old_ones_do_not() {
-        let t0 = Instant::now();
-        let at = |s| t0 + Duration::from_secs(s);
-        let mut tasks = HashMap::new();
-        assert!(!tasks_busy(&tasks, t0));
-        tasks.insert(1, t0);
-        assert!(tasks_busy(&tasks, at(1)));
-        assert!(!tasks_busy(&tasks, at(6)));
-        assert_eq!(tasks_busy_until(&tasks, at(6)), None);
-        tasks.insert(2, at(3));
-        assert!(tasks_busy(&tasks, at(6)));
-        assert_eq!(tasks_busy_until(&tasks, at(6)), Some(at(8)));
-        assert_eq!(tasks_busy_until(&tasks, at(9)), None);
-    }
 
     #[test]
     fn clamp_applies_min_then_max() {
