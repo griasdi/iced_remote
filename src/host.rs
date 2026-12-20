@@ -35,7 +35,7 @@ use crate::args::HostArgs;
 use crate::channel::{self, Inflight};
 use crate::image::{self, Frame};
 use crate::keys::{key_down_events, key_events, key_up_events};
-use crate::protocol::{self, Command, Request, Shot};
+use crate::protocol::{self, Command, Interaction, ProcessCommand, Request, Shot, WindowCommand};
 use crate::reply::Reply;
 use crate::target::{self, Node, Target};
 
@@ -932,12 +932,36 @@ where
 
     fn control(&mut self, request: Request, reply: mpsc::Sender<Reply>) {
         let Request { window, command } = request;
-        // Commands about the process, not a window, ignore the selector.
+        match command {
+            Command::Process(command) => self.process_command(command, window, reply),
+            Command::Window(command) => match self.resolve(window) {
+                Ok(id) => self.window_command(id, command, reply),
+                Err(e) => {
+                    let _ = reply.send(Reply::err(e));
+                }
+            },
+            Command::Interaction(interaction) => {
+                let answer = match self.resolve(window) {
+                    Ok(id) => self.interaction(id, interaction),
+                    Err(e) => Reply::err(e),
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
+    /// A command about the process; only `info` reads the window selector.
+    fn process_command(
+        &mut self,
+        command: ProcessCommand,
+        window: Option<usize>,
+        reply: mpsc::Sender<Reply>,
+    ) {
         let answer = match command {
-            Command::Help => self.help(),
-            Command::Windows => self.windows(),
-            Command::Info => self.info(window),
-            Command::WaitIdle { quiet, timeout } => {
+            ProcessCommand::Help => self.help(),
+            ProcessCommand::Windows => self.windows(),
+            ProcessCommand::Info => self.info(window),
+            ProcessCommand::WaitIdle { quiet, timeout } => {
                 self.idle_waiters.push(IdleWaiter {
                     quiet,
                     timeout,
@@ -946,11 +970,11 @@ where
                 });
                 return;
             }
-            Command::RecordStop => match self.recording.take() {
+            ProcessCommand::RecordStop => match self.recording.take() {
                 Some(recording) => recording.finish(),
                 None => Reply::err("not recording"),
             },
-            Command::Appearance(mode) => {
+            ProcessCommand::Appearance(mode) => {
                 self.appearance = mode;
                 self.runtime
                     .broadcast(subscription::Event::SystemThemeChanged(mode));
@@ -960,24 +984,20 @@ where
                 self.settle();
                 Reply::ok()
             }
-            Command::Clip => match self.clipboard.read(clipboard::Kind::Standard) {
+            ProcessCommand::Clip => match self.clipboard.read(clipboard::Kind::Standard) {
                 Some(text) => Reply::ok_with(text),
                 None => Reply::ok(),
             },
-            Command::ClipSet(text) => {
+            ProcessCommand::ClipSet(text) => {
                 self.clipboard.write(clipboard::Kind::Standard, text);
                 Reply::ok()
             }
-            Command::Quit => {
+            ProcessCommand::Quit => {
                 self.quit_replies.push(reply);
                 self.quit();
                 return;
             }
-            Command::Custom { name, args } => self.custom(&name, &args),
-            command => match self.resolve(window) {
-                Ok(id) => return self.window_command(id, command, reply),
-                Err(e) => Reply::err(e),
-            },
+            ProcessCommand::Custom { name, args } => self.custom(&name, &args),
         };
         let _ = reply.send(answer);
     }
@@ -1049,10 +1069,15 @@ where
         }
     }
 
-    /// A command that acts on the window `id`.
-    fn window_command(&mut self, id: window::Id, command: Command, reply: mpsc::Sender<Reply>) {
+    /// A command that needs the window `id`'s state or the renderer.
+    fn window_command(
+        &mut self,
+        id: window::Id,
+        command: WindowCommand,
+        reply: mpsc::Sender<Reply>,
+    ) {
         let answer = match command {
-            Command::Size => {
+            WindowCommand::Size => {
                 let size = self.ui_size(id);
                 Reply::ok_with(format!(
                     "{} {} {}",
@@ -1061,11 +1086,68 @@ where
                     self.total_scale(id)
                 ))
             }
-            Command::Move { to, over } if over.is_zero() => {
+            WindowCommand::Focused => self.focused(id),
+            WindowCommand::WaitFor { target, timeout } => {
+                return self.wait_target(id, target, true, timeout, reply);
+            }
+            WindowCommand::WaitGone { target, timeout } => {
+                return self.wait_target(id, target, false, timeout, reply);
+            }
+            WindowCommand::Screenshot(shot) => self.screenshot_command(id, shot),
+            WindowCommand::Record(path) => self.record(id, path),
+            // A video has one frame size.
+            WindowCommand::Resize(_) | WindowCommand::Scale(_)
+                if self.recording.as_ref().is_some_and(|r| r.window == id) =>
+            {
+                Reply::err("stop the recording first")
+            }
+            WindowCommand::Resize(size) => {
+                let Some(window) = self.win(id) else {
+                    let _ = reply.send(Reply::err("window closed"));
+                    return;
+                };
+                let size = clamp(&window.settings, size);
+                if let Some(e) = too_large(size, window.os_scale) {
+                    Reply::err(e)
+                } else {
+                    if let Some(window) = self.win_mut(id) {
+                        window.size = size;
+                    }
+                    let ui = self.ui_size(id);
+                    self.input(id, [Event::Window(window::Event::Resized(ui))]);
+                    Reply::ok_with(format!("{} {}", size.width, size.height))
+                }
+            }
+            WindowCommand::Scale(scale) => {
+                if let Some(e) = self.win(id).and_then(|w| too_large(w.size, scale)) {
+                    Reply::err(e)
+                } else {
+                    if let Some(window) = self.win_mut(id) {
+                        window.os_scale = scale;
+                    }
+                    let size = self.ui_size(id);
+                    self.input(
+                        id,
+                        [
+                            Event::Window(window::Event::Rescaled(scale)),
+                            Event::Window(window::Event::Resized(size)),
+                        ],
+                    );
+                    Reply::ok()
+                }
+            }
+        };
+        let _ = reply.send(answer);
+    }
+
+    /// An interaction with the window `id`'s widgets.
+    fn interaction(&mut self, id: window::Id, interaction: Interaction) -> Reply {
+        match interaction {
+            Interaction::Move { to, over } if over.is_zero() => {
                 self.pointer(id, vec![moved(to)], Duration::ZERO);
                 Reply::ok()
             }
-            Command::Move { to, over } => {
+            Interaction::Move { to, over } => {
                 let from = self.win(id).and_then(|w| w.cursor.position()).unwrap_or(to);
                 let steps = u32::try_from(over.as_millis() / 16)
                     .unwrap_or(u32::MAX)
@@ -1073,19 +1155,19 @@ where
                 self.pointer(id, path(from, to, steps).collect(), over / steps);
                 Reply::ok()
             }
-            Command::Down(button) => {
+            Interaction::Down(button) => {
                 self.pointer(id, vec![pressed(button)], Duration::ZERO);
                 Reply::ok()
             }
-            Command::Up(button) => {
+            Interaction::Up(button) => {
                 self.pointer(id, vec![released(button)], Duration::ZERO);
                 Reply::ok()
             }
-            Command::Click(at, button, modifiers) => {
+            Interaction::Click(at, button, modifiers) => {
                 self.click(id, at, button, modifiers);
                 Reply::ok()
             }
-            Command::DoubleClick(at) => {
+            Interaction::DoubleClick(at) => {
                 self.pointer(
                     id,
                     vec![
@@ -1099,7 +1181,7 @@ where
                 );
                 Reply::ok()
             }
-            Command::Drag {
+            Interaction::Drag {
                 from,
                 to,
                 steps,
@@ -1113,7 +1195,7 @@ where
                 self.pointer(id, events, over / steps);
                 Reply::ok()
             }
-            Command::Scroll { at, dx, dy } => {
+            Interaction::Scroll { at, dx, dy } => {
                 self.pointer(
                     id,
                     vec![
@@ -1126,21 +1208,21 @@ where
                 );
                 Reply::ok()
             }
-            Command::Key(keystroke) => {
+            Interaction::Key(keystroke) => {
                 self.input(id, key_events(&keystroke, self.held));
                 Reply::ok()
             }
-            Command::KeyDown(keystroke) => {
+            Interaction::KeyDown(keystroke) => {
                 self.held |= keystroke.modifiers;
                 self.input(id, key_down_events(&keystroke, self.held));
                 Reply::ok()
             }
-            Command::KeyUp(keystroke) => {
+            Interaction::KeyUp(keystroke) => {
                 self.held -= keystroke.modifiers;
                 self.input(id, key_up_events(&keystroke, self.held));
                 Reply::ok()
             }
-            Command::Type { keystrokes, any } => {
+            Interaction::Type { keystrokes, any } => {
                 let refused = if any {
                     None
                 } else {
@@ -1158,7 +1240,7 @@ where
                     }
                 }
             }
-            Command::Tap { target, nth } => {
+            Interaction::Tap { target, nth } => {
                 let nodes = self.inventory(id);
                 match target::pick(&nodes, &target, nth) {
                     Ok(node) => {
@@ -1174,7 +1256,7 @@ where
                     Err(e) => Reply::err(e),
                 }
             }
-            Command::Hover { target, nth } => {
+            Interaction::Hover { target, nth } => {
                 let nodes = self.inventory(id);
                 match target::pick(&nodes, &target, nth) {
                     Ok(node) => {
@@ -1185,14 +1267,14 @@ where
                     Err(e) => Reply::err(e),
                 }
             }
-            Command::Find { target, nth } => {
+            Interaction::Find { target, nth } => {
                 let nodes = self.inventory(id);
                 match target::pick(&nodes, &target, nth) {
                     Ok(node) => Reply::ok_with(target::rect_words(node.rect())),
                     Err(e) => Reply::err(e),
                 }
             }
-            Command::FindAll(target) => {
+            Interaction::FindAll(target) => {
                 let nodes = self.inventory(id);
                 let lines: Vec<String> = nodes
                     .iter()
@@ -1212,8 +1294,7 @@ where
                     Reply::list(lines)
                 }
             }
-            Command::Focused => self.focused(id),
-            Command::Tree { all } => {
+            Interaction::Tree { all } => {
                 let nodes = self.inventory(id);
                 let lines = target::filtered(&nodes, all)
                     .iter()
@@ -1222,56 +1303,7 @@ where
                     .collect();
                 Reply::list(lines)
             }
-            Command::WaitFor { target, timeout } => {
-                return self.wait_target(id, target, true, timeout, reply);
-            }
-            Command::WaitGone { target, timeout } => {
-                return self.wait_target(id, target, false, timeout, reply);
-            }
-            Command::Screenshot(shot) => self.screenshot_command(id, shot),
-            Command::Record(path) => self.record(id, path),
-            // A video has one frame size.
-            Command::Resize(_) | Command::Scale(_)
-                if self.recording.as_ref().is_some_and(|r| r.window == id) =>
-            {
-                Reply::err("stop the recording first")
-            }
-            Command::Resize(size) => {
-                let Some(window) = self.win(id) else {
-                    let _ = reply.send(Reply::err("window closed"));
-                    return;
-                };
-                let size = clamp(&window.settings, size);
-                if let Some(e) = too_large(size, window.os_scale) {
-                    Reply::err(e)
-                } else {
-                    if let Some(window) = self.win_mut(id) {
-                        window.size = size;
-                    }
-                    let ui = self.ui_size(id);
-                    self.input(id, [Event::Window(window::Event::Resized(ui))]);
-                    Reply::ok_with(format!("{} {}", size.width, size.height))
-                }
-            }
-            Command::Scale(scale) => {
-                if let Some(e) = self.win(id).and_then(|w| too_large(w.size, scale)) {
-                    Reply::err(e)
-                } else {
-                    if let Some(window) = self.win_mut(id) {
-                        window.os_scale = scale;
-                    }
-                    let size = self.ui_size(id);
-                    self.input(
-                        id,
-                        [
-                            Event::Window(window::Event::Rescaled(scale)),
-                            Event::Window(window::Event::Resized(size)),
-                        ],
-                    );
-                    Reply::ok()
-                }
-            }
-            Command::Drop(path) => {
+            Interaction::Drop(path) => {
                 self.input(
                     id,
                     [
@@ -1281,18 +1313,7 @@ where
                 );
                 Reply::ok()
             }
-            Command::Help
-            | Command::Info
-            | Command::Windows
-            | Command::WaitIdle { .. }
-            | Command::RecordStop
-            | Command::Appearance(_)
-            | Command::Clip
-            | Command::ClipSet(_)
-            | Command::Quit
-            | Command::Custom { .. } => unreachable!("answered by control"),
-        };
-        let _ = reply.send(answer);
+        }
     }
 }
 

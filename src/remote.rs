@@ -109,7 +109,7 @@ where
         build: impl Fn(&str) -> Result<A::Message, String> + 'static,
     ) -> Self {
         assert!(
-            !protocol::is_builtin(name),
+            protocol::spec(name).is_none(),
             "iced_remote: custom command \"{name}\" collides with a built-in command"
         );
         self.commands.push(Custom {
