@@ -83,3 +83,17 @@ github.com/griasdi/iced_remote.
 
 `type(scope): summary`, one line, max 60 chars, imperative. Types: feat, fix,
 docs, chore, refactor, test, style, perf.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues on griasdi/iced_remote (`gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default role labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `GLOSSARY.md` plus `docs/adr/`, created lazily. See `docs/agents/domain.md`.
